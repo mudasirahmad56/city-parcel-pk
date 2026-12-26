@@ -32,7 +32,7 @@ class _SellPageState extends State<SellPage> {
     return Scaffold(
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () => openPage(context, AddItemPage(s)), backgroundColor: accent, foregroundColor: Colors.white, elevation: 2,
-        icon: const Icon(Icons.add), label: const Text('Add item', style: TextStyle(fontFamily: 'Manrope', fontSize: 16, fontWeight: FontWeight.w700)),
+        icon: const Icon(Icons.add), label: const Text('Own stock', style: TextStyle(fontFamily: 'Manrope', fontSize: 16, fontWeight: FontWeight.w700)),
       ),
       body: PageList(children: [
         Row(children: [
@@ -43,6 +43,11 @@ class _SellPageState extends State<SellPage> {
         OutlinedButton.icon(
           style: OutlinedButton.styleFrom(minimumSize: const Size(48, 48)),
           onPressed: () => openPage(context, ParcelsPage(s)), icon: const Icon(Icons.inventory_2_outlined), label: const Text('My parcels'),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          'Refused or returned parcels are sold from My parcels. They need a courier document first.',
+          style: context.text.bodySmall?.copyWith(color: quiet),
         ),
         const SizedBox(height: 18),
         Container(
@@ -62,7 +67,7 @@ class _SellPageState extends State<SellPage> {
           if (s.mySales.isEmpty) const Empty('No orders yet', 'New orders come here. You accept them, no admin is needed.', icon: Icons.receipt_long_outlined),
           for (final o in s.mySales) OrderCard(s, o, forSeller: true),
         ] else ...[
-          if (s.myItems.isEmpty) const Empty('Nothing on sale', 'Add your first refused parcel.'),
+          if (s.myItems.isEmpty) const Empty('Nothing on sale', 'Add an item from your own stock, or sell a parcel from My parcels.'),
           for (final i in s.myItems) _item(i),
         ],
       ]),
@@ -137,6 +142,7 @@ class AddItemPage extends StatefulWidget {
 class _AddItemPageState extends State<AddItemPage> with Busy {
   final title = TextEditingController(), oldPrice = TextEditingController(), newPrice = TextEditingController();
   String category = categories.first, condition = conditions.first, photo = '';
+  bool declared = false; // the seller ticks this: the item is their own stock, not a refused or returned parcel
   late String? cityId = widget.store.openCities.where((c) => c.id == widget.store.me!.cityId).firstOrNull?.id;
 
   @override
@@ -172,7 +178,7 @@ class _AddItemPageState extends State<AddItemPage> with Busy {
   Future<void> _save() => run(() async {
         await widget.store.addItem(
           title: title.text, category: category, condition: condition, cityId: cityId ?? '',
-          oldPrice: oldPrice.text, newPrice: newPrice.text, photo: photo,
+          oldPrice: oldPrice.text, newPrice: newPrice.text, photo: photo, declared: declared,
         );
         if (!mounted) return;
         say(context, 'Your item is on sale now.');
@@ -181,7 +187,8 @@ class _AddItemPageState extends State<AddItemPage> with Busy {
 
   @override
   Widget build(BuildContext context) => FormPage(
-        title: 'Add a refused parcel', note: 'It goes on sale at once, for $holdDays days.', button: 'Put on sale', onSave: busy ? null : _save, error: error,
+        title: 'Add your own stock', note: 'Not for refused parcels. Those go in My parcels. It goes on sale at once, for $holdDays days.',
+        button: 'Put on sale', onSave: busy ? null : _save, error: error,
         children: [
           Semantics(
             button: true, label: 'Add photo',
@@ -210,14 +217,17 @@ class _AddItemPageState extends State<AddItemPage> with Busy {
             const SizedBox(width: 12),
             Expanded(child: Field('New price (Rs)', newPrice, number: true)),
           ]),
-          Choice('City where the parcel is now', cityId, [for (final c in widget.store.openCities) c.id], (id) => widget.store.city(id).name, (v) => setState(() => cityId = v)),
+          Choice('City where the item is now', cityId, [for (final c in widget.store.openCities) c.id], (id) => widget.store.city(id).name, (v) => setState(() => cityId = v)),
           Pills('Type', category, categories, (v) => setState(() => category = v)),
           Pills('Condition', condition, conditions, (v) => setState(() => condition = v)),
           Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
             const Icon(Icons.privacy_tip_outlined, size: 20, color: quiet),
             const SizedBox(width: 10),
-            Expanded(child: Text("Remove the first buyer's name, phone and address from the parcel.", style: context.text.bodyMedium?.copyWith(color: quiet))),
+            Expanded(child: Text("Remove any buyer's name, phone and address from the photo.", style: context.text.bodyMedium?.copyWith(color: quiet))),
           ]),
+          const SizedBox(height: 18),
+          Text(ownStockNote, style: context.text.bodySmall?.copyWith(color: quiet)),
+          Agree(value: declared, onChanged: (v) => setState(() => declared = v), text: ownStockDeclaration),
         ],
       );
 }

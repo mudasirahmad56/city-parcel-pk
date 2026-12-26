@@ -100,7 +100,7 @@ class TermsPage extends StatelessWidget {
         appBar: AppBar(backgroundColor: Colors.white, surfaceTintColor: Colors.transparent, title: Text('Terms and Conditions', style: context.text.headlineSmall)),
         body: PageList(width: 620, children: [
           _part(context, 'Accounts', 'One email or mobile number belongs to one account. Give your true name and details. Keep your password private.'),
-          _part(context, 'Selling', 'Sell only items that you are allowed to sell. Give the true condition and prices. A new price must be lower than the old price. Fake or wrong items are removed.'),
+          _part(context, 'Selling', 'Sell only items that you are allowed to sell. Give the true condition and prices. A new price must be lower than the old price. Fake or wrong items are removed. You can sell your own items or items you have permission to sell. Refused or returned parcels are not your own stock. You must provide correct information. We may remove listings or suspend accounts if sellers provide false information or break these rules.'),
           _part(context, 'Buying', 'Pay cash when the parcel is delivered. You can cancel an order only before the seller sends it.'),
           _part(context, 'Fee', 'Our fee is $feePercent% of the price of each delivered order.'),
           _part(context, 'Reports and blocking', 'Anyone can report an item. The admin can remove an item or block an account that breaks these rules. A blocked account cannot log in.'),

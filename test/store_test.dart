@@ -52,7 +52,7 @@ void main() {
   }
 
   Future<void> addShirt(String cityId, {String oldPrice = '1000', String newPrice = '600'}) =>
-      s.addItem(title: 'Test shirt', category: 'Clothes', condition: conditions[0], cityId: cityId, oldPrice: oldPrice, newPrice: newPrice);
+      s.addItem(title: 'Test shirt', category: 'Clothes', condition: conditions[0], cityId: cityId, oldPrice: oldPrice, newPrice: newPrice, declared: true);
 
   test('a new city works at once for sellers and buyers', () async {
     await login(admin);
@@ -158,9 +158,18 @@ void main() {
     await expectLater(() => s.report(i, 'Fake or wrong item'), refused);
     await expectLater(() => s.closeReport(s.openReports.first, removeItem: true), refused);
     await login(admin);
-    await s.closeReport(s.openReports.first, removeItem: true);
+    await expectLater(() => s.closeReport(s.openReports.first, removeItem: true), refused, reason: 'removing needs a reason for the seller');
+    await expectLater(() => s.closeReport(s.openReports.first, removeItem: true, reason: 'ab'), refused, reason: 'the reason needs 3 letters or more');
+    await s.closeReport(s.openReports.first, removeItem: true, reason: 'Sold a fake shirt');
     expect(s.openReports, isEmpty);
     expect(i.status, ItemStatus.removed);
+  });
+
+  test('a report needs a reason from the list, in the app too', () async {
+    await login(buyer);
+    final i = s.shop().first;
+    await expectLater(() => s.report(i, 'Something else entirely'), refused, reason: 'only reasons from reportReasons');
+    expect(s.openReports, isEmpty);
   });
 
   test('a new item can be ordered at once', () async {
@@ -443,11 +452,11 @@ void main() {
     final city = s.cities.first.id, before = s.myItems.length;
     final tooBig = base64Encode(List.filled(itemPhotoBytes + 1, 1)), fits = base64Encode(List.filled(itemPhotoBytes, 1));
     await expectLater(
-      () => s.addItem(title: 'Test shirt', category: 'Clothes', condition: conditions[0], cityId: city, oldPrice: '1000', newPrice: '600', photo: tooBig),
+      () => s.addItem(title: 'Test shirt', category: 'Clothes', condition: conditions[0], cityId: city, oldPrice: '1000', newPrice: '600', photo: tooBig, declared: true),
       throwsA(isA<Problem>().having((p) => p.message, 'message', 'This picture is too big. Try another one.')),
     );
     expect(s.myItems.length, before, reason: 'the item is not saved');
-    await s.addItem(title: 'Test shirt', category: 'Clothes', condition: conditions[0], cityId: city, oldPrice: '1000', newPrice: '600', photo: fits);
+    await s.addItem(title: 'Test shirt', category: 'Clothes', condition: conditions[0], cityId: city, oldPrice: '1000', newPrice: '600', photo: fits, declared: true);
     expect(s.myItems.first.photo, fits);
   });
 
@@ -563,7 +572,7 @@ void main() {
     /// The seller sends a document for the parcel. It waits for the admin.
     Future<Parcel> sentParcel() async {
       final p = await registerCod();
-      await s.addEvidence(p, EvidenceKind.courierDocument, picture);
+      await s.addEvidence(p, EvidenceKind.courierRelease, picture);
       return p;
     }
 
@@ -589,7 +598,7 @@ void main() {
       await expectLater(() => s.registerParcel(source: ParcelSource.codReturn, title: 'Ba', courier: 'TCS', trackingRef: 'T1234', cityId: s.me!.cityId), refused, reason: 'name too short');
       await expectLater(() => s.registerParcel(source: ParcelSource.codReturn, title: 'Shirts', courier: 'T', trackingRef: 'T1234', cityId: s.me!.cityId), refused, reason: 'courier too short');
       await expectLater(() => s.registerParcel(source: ParcelSource.codReturn, title: 'Shirts', courier: '', trackingRef: 'T1234', cityId: s.me!.cityId), refused);
-      await s.registerParcel(source: ParcelSource.inventory, title: 'My own shirts', cityId: s.me!.cityId);
+      await s.registerParcel(source: ParcelSource.inventory, title: 'My own shirts', cityId: s.me!.cityId, declared: true);
       expect(s.myParcels.first.status, ParcelState.authorized);
       expect(s.myParcels.first.courier, '', reason: 'own stock has no courier or tracking number');
     });
@@ -636,18 +645,101 @@ void main() {
       await login(buyer);
       await s.report(s.listingOf(p)!, 'Fake or wrong item');
       await login(admin);
-      await s.closeReport(s.openReports.first, removeItem: true);
-      expect(p.status, ParcelState.authorized, reason: 'the listing was removed, so the parcel is approved again');
+      await s.closeReport(s.openReports.first, removeItem: true, reason: 'Fake shirt, not the seller\'s');
+      expect(p.status, ParcelState.rejected, reason: 'a custody removal needs a new document before the parcel can be listed again');
+      await login(seller);
+      await expectLater(() => s.listParcel(p, category: categories.first, condition: conditions.first, oldPrice: '1000', newPrice: '600'), refused);
+      await s.addEvidence(p, EvidenceKind.parcelPhoto, base64Encode(List.filled(1000, 8)));
+      await login(admin);
+      await s.reviewEvidence(s.documentsOf(p).last, approve: true, note: 'Photo matches the parcel');
       await login(seller);
       await s.listParcel(p, category: categories.first, condition: conditions.first, oldPrice: '1000', newPrice: '600');
       expect(p.status, ParcelState.listed);
+    });
+
+    test('removal kinds: conduct and listing removals put an own-stock parcel back with the seller, with no new document', () async {
+      await login(seller);
+      await addShirt(s.me!.cityId);
+      final conduct = s.myParcels.first;
+      await addShirt(s.me!.cityId);
+      final listing = s.myParcels.first;
+      await login(buyer);
+      await s.report(s.listingOf(conduct)!, 'Seller asked for money first');
+      await s.report(s.listingOf(listing)!, 'Wrong price or description');
+      await login(admin);
+      await s.closeReport(s.openReports.firstWhere((r) => r.itemId == s.listingOf(conduct)!.id), removeItem: true, reason: 'Asked for money before sale');
+      await s.closeReport(s.openReports.firstWhere((r) => r.itemId == s.listingOf(listing)!.id), removeItem: true, reason: 'Price in the text is wrong');
+      expect(conduct.status, ParcelState.authorized, reason: 'conduct is not custody');
+      expect(listing.status, ParcelState.authorized, reason: 'an ordinary listing problem is not custody');
+      expect(s.historyOf(conduct).last.note, contains('Asked for money before sale'), reason: 'the seller sees the reason');
+      expect(s.historyOf(conduct).last.note, isNot(contains('custody')));
+      await login(seller);
+      await s.listParcel(conduct, category: categories.first, condition: conditions.first, oldPrice: '1000', newPrice: '600');
+      expect(conduct.status, ParcelState.listed, reason: 'relisting needs no new document');
+    });
+
+    test('a custody removal of an own-stock parcel rejects it, and the reason is in its history', () async {
+      await login(seller);
+      await addShirt(s.me!.cityId);
+      final p = s.myParcels.first;
+      await login(buyer);
+      await s.report(s.listingOf(p)!, 'Photo does not match');
+      await login(admin);
+      await expectLater(() => s.closeReport(s.openReports.first, removeItem: true), refused, reason: 'a reason is required');
+      expect(p.status, ParcelState.listed, reason: 'a refused removal changes nothing');
+      expect(s.openReports, isNotEmpty, reason: 'and closes no report');
+      await s.closeReport(s.openReports.first, removeItem: true, reason: 'Photo is not this item');
+      expect(p.status, ParcelState.rejected);
+      expect(s.historyOf(p).last.note, contains('Photo is not this item'));
+      expect(s.historyOf(p).last.note, contains('custody'));
+    });
+
+    test('custody removal of a back listing: the parcel is rejected, the seller sees the reason, and the buyer does not', () async {
+      await login(seller);
+      await addShirt(s.me!.cityId);
+      final p = s.myParcels.first;
+      final i = s.listingOf(p)!;
+      time = time.add(const Duration(days: holdDays, hours: 1));
+      s.closeOldItems();
+      expect(i.status, ItemStatus.back);
+      expect(p.status, ParcelState.authorized, reason: 'days over: back with the seller, no document needed');
+      await login(buyer);
+      await s.report(i, 'Photo does not match');
+      await login(admin);
+      expect(s.removalKindFor(i.id), RemovalKind.custody, reason: 'a custody report makes the removal custody');
+      await s.closeReport(s.openReports.first, removeItem: true, reason: 'Photo is of another shirt');
+      expect(i.status, ItemStatus.removed);
+      expect(p.status, ParcelState.rejected, reason: 'custody removal of a back listing: authorized to rejected');
+      final last = s.historyOf(p).last;
+      expect(last.from, 'authorized');
+      expect(last.to, ParcelState.rejected);
+      expect(last.note, contains('custody'));
+      expect(last.note, contains('Photo is of another shirt'));
+      await login(seller);
+      expect(s.historyOf(p).last.note, contains('Photo is of another shirt'), reason: 'the seller sees the reason');
+      await expectLater(() => s.listParcel(p, category: categories.first, condition: conditions.first, oldPrice: '1000', newPrice: '600'), refused, reason: 'a rejected parcel needs a new document first');
+      await login(buyer);
+      expect(() => s.historyOf(p), throwsA(isA<Problem>()), reason: 'the buyer cannot read the parcel history or its reason');
+    });
+
+    test('a listing with only a conduct report is not custody; no report at all is custody', () async {
+      await login(seller);
+      await addShirt(s.me!.cityId);
+      final i = s.items.firstWhere((x) => x.parcelId == s.myParcels.first.id);
+      await login(admin);
+      expect(s.removalKindFor(i.id), RemovalKind.custody, reason: 'no open report is treated as custody');
+      await login(buyer);
+      await s.report(i, 'Seller asked for money first');
+      await login(admin);
+      expect(s.removalKindFor(i.id), RemovalKind.conduct);
     });
 
     test('another seller cannot see, list or change a parcel', () async {
       final p = await registerCod();
       final other = s.members.firstWhere((m) => m.role == Role.seller && m.id != p.sellerId);
       await login(other.contact);
-      expect(s.myParcels, isEmpty);
+      expect(s.myParcels.where((x) => x.id == p.id), isEmpty, reason: 'the other seller does not see this parcel');
+      expect(s.myParcels.every((x) => x.sellerId == other.id), isTrue);
       expect(() => s.historyOf(p), refused);
       await expectLater(() => s.listParcel(p, category: categories.first, condition: conditions.first, oldPrice: '1000', newPrice: '600'), refused);
       await expectLater(() => s.updateParcel(p, title: 'Changed name'), refused);
@@ -673,11 +765,124 @@ void main() {
       await expectLater(() => s.addEvidence(p, EvidenceKind.parcelPhoto, picture), refused);
     });
 
-    test('ordinary stock still works without a parcel', () async {
+    test('ordinary stock is a parcel of its own: no document, no admin approval, and on sale at once', () async {
       await login(seller);
       await addShirt(s.me!.cityId);
-      expect(s.myItems.first.parcelId, isNull);
-      expect(s.shop().any((i) => i.id == s.myItems.first.id), isTrue);
+      final i = s.myItems.first, p = s.parcel(i.parcelId!);
+      expect(p.source, ParcelSource.inventory);
+      expect(p.status, ParcelState.listed);
+      expect(s.documentsOf(p), isEmpty);
+      expect(i.status, ItemStatus.live);
+      expect(s.shop().any((x) => x.id == i.id), isTrue);
+    });
+
+    test('every new listing has a parcel: ordinary stock creates one, and no listing is made without it', () async {
+      await login(seller);
+      await addShirt(s.me!.cityId);
+      await addShirt(s.me!.cityId);
+      expect(s.items, isNotEmpty);
+      expect(s.items.every((i) => i.parcelId != null), isTrue);
+      final mine = s.items.where((i) => i.title == 'Test shirt').toList();
+      expect(mine, hasLength(2));
+      expect(mine.map((i) => i.parcelId).toSet(), hasLength(2), reason: 'each listing has its own parcel');
+    });
+
+    test('a refused COD parcel is not re-listed by the ordinary stock route', () async {
+      final p = await sentParcel();
+      await login(admin);
+      await s.reviewEvidence(s.documentsOf(p).first, approve: false, note: 'The courier label is not readable');
+      await login(seller);
+      await addShirt(s.me!.cityId);
+      expect(p.status, ParcelState.rejected, reason: 'the rejected parcel is still rejected');
+      expect(s.listingOf(p), isNull, reason: 'no listing for the rejected parcel');
+      expect(s.items.where((i) => i.parcelId == p.id), isEmpty);
+      await expectLater(() => s.listParcel(p, category: categories.first, condition: conditions.first, oldPrice: '1000', newPrice: '600'), refused);
+    });
+
+    test('only the admin approves or rejects evidence: a buyer cannot', () async {
+      final p = await sentParcel();
+      final doc = s.documentsOf(p).first;
+      await login(buyer);
+      await expectLater(() => s.reviewEvidence(doc, approve: true, note: 'Looks fine'), refused);
+      expect(doc.review, ReviewStatus.pending);
+    });
+
+    test('an old listing without a parcel is not put on sale again; the seller adds it again as own stock', () async {
+      await login(seller);
+      final old = Item(
+        id: 'old-listing-1', sellerId: s.me!.id, cityId: s.me!.cityId, title: 'Old shirt', category: categories.first, condition: conditions.first,
+        oldPrice: 1000, newPrice: 600, status: ItemStatus.back, liveAt: 0,
+      );
+      s.items.add(old);
+      await expectLater(() => s.sellAgain(old), refused);
+      expect(old.status, ItemStatus.back, reason: 'nothing changed');
+    });
+
+    test('a refusal notice is not a document kind: only a courier release or a parcel photo can be sent', () {
+      expect(EvidenceKind.values.map((k) => k.wire), ['courier_release', 'parcel_photo']);
+    });
+
+    test('a rejection needs a reason of 3 letters or more, and a refused check changes nothing', () async {
+      final p = await sentParcel();
+      await login(admin);
+      final doc = s.documentsOf(p).first;
+      await expectLater(() => s.reviewEvidence(doc, approve: false), refused, reason: 'no reason given');
+      await expectLater(() => s.reviewEvidence(doc, approve: false, note: '  no '), refused, reason: 'reason too short after trimming');
+      expect(doc.review, ReviewStatus.pending);
+      expect(p.status, ParcelState.underReview);
+      await s.reviewEvidence(doc, approve: false, note: 'The courier label is not readable');
+      expect(doc.reviewNote, 'The courier label is not readable');
+      expect(p.status, ParcelState.rejected);
+    });
+
+    test('a rejected parcel takes another document, the admin approves it, and only then can it be listed', () async {
+      final p = await sentParcel();
+      await login(admin);
+      final first = s.documentsOf(p).first;
+      await s.reviewEvidence(first, approve: false, note: 'The courier label is not readable');
+      await login(seller);
+      await s.addEvidence(p, EvidenceKind.parcelPhoto, base64Encode(List.filled(1000, 9)));
+      expect(p.status, ParcelState.underReview, reason: 'the new document waits for the admin');
+      expect(s.documentsOf(p), hasLength(2), reason: 'the rejected document stays in the history');
+      await expectLater(() => s.listParcel(p, category: categories.first, condition: conditions.first, oldPrice: '1000', newPrice: '600'), refused);
+      await login(admin);
+      await s.reviewEvidence(s.documentsOf(p).where((d) => d.review == ReviewStatus.pending).single, approve: true, note: 'Parcel and label are clear');
+      await login(seller);
+      expect(p.status, ParcelState.authorized);
+      await s.listParcel(p, category: categories.first, condition: conditions.first, oldPrice: '1000', newPrice: '600');
+      expect(p.status, ParcelState.listed);
+      expect([for (final e in s.historyOf(p)) e.to], [
+        ParcelState.registered, ParcelState.awaitingEvidence, ParcelState.underReview, ParcelState.rejected,
+        ParcelState.underReview, ParcelState.authorized, ParcelState.listed,
+      ]);
+    });
+
+    test('own stock is listed with no document and no courier details', () async {
+      await login(seller);
+      await s.registerParcel(source: ParcelSource.inventory, title: 'My own shirts', cityId: s.me!.cityId, declared: true);
+      final p = s.myParcels.first;
+      expect(p.status, ParcelState.authorized);
+      expect(s.documentsOf(p), isEmpty);
+      await s.listParcel(p, category: categories.first, condition: conditions.first, oldPrice: '1000', newPrice: '600');
+      expect(p.status, ParcelState.listed);
+      expect(s.listingOf(p)!.parcelId, p.id);
+    });
+
+    test('the seller cannot approve their own document, so only the admin can let a parcel be listed', () async {
+      final p = await sentParcel();
+      await expectLater(() => s.reviewEvidence(s.documentsOf(p).first, approve: true, note: 'Looks fine'), refused, reason: 'the seller approves their own document');
+      expect(p.status, ParcelState.underReview);
+      expect(s.parcelsToReview, isEmpty, reason: 'the seller does not see the review queue');
+    });
+
+    test('another seller cannot send a document for a parcel, and the seller cannot review the document', () async {
+      final p = await sentParcel();
+      final doc = s.evidence.firstWhere((e) => e.parcelId == p.id);
+      final other = s.members.firstWhere((m) => m.role == Role.seller && m.id != p.sellerId);
+      await login(other.contact);
+      await expectLater(() => s.addEvidence(p, EvidenceKind.courierRelease, picture), refused);
+      await expectLater(() => s.reviewEvidence(doc, approve: true, note: 'Looks fine'), refused);
+      expect(doc.review, ReviewStatus.pending);
     });
 
     test('a parcel listing follows its orders: sold, back to listed when cancelled, returned to the seller, and listed again', () async {
@@ -695,9 +900,183 @@ void main() {
       for (final step in [OrderStatus.accepted, OrderStatus.sent, OrderStatus.returned]) {
         await s.moveOrder(s.mySales.first, step);
       }
-      expect(p.status, ParcelState.returnedToSeller);
+      expect(p.status, ParcelState.awaitingEvidence, reason: 'a returned COD parcel needs a new document before it can be sold again');
+      await expectLater(() => s.sellAgain(i), refused);
+      expect(i.status, ItemStatus.back, reason: 'nothing changed');
+      await s.addEvidence(p, EvidenceKind.courierRelease, base64Encode(List.filled(1000, 8)));
+      expect(p.status, ParcelState.underReview);
+      await login(admin);
+      await s.reviewEvidence(s.documentsOf(p).where((d) => d.review == ReviewStatus.pending).single, approve: true, note: 'New courier letter is clear');
+      await login(seller);
+      expect(p.status, ParcelState.authorized);
+      await s.listParcel(p, category: categories.first, condition: conditions.first, oldPrice: '1000', newPrice: '600');
+      expect(p.status, ParcelState.listed);
+      expect(s.items.where((x) => x.parcelId == p.id && x.status != ItemStatus.removed), hasLength(1), reason: 'one listing on sale');
+    });
+
+    test('expiry: a listing whose 3 days are over goes back, and its parcel goes back to approved at once', () async {
+      final p = await listedParcel();
+      final i = s.listingOf(p)!;
+      time = time.add(const Duration(days: holdDays) - const Duration(milliseconds: 1));
+      s.closeOldItems();
+      expect(i.status, ItemStatus.live, reason: '1 millisecond before 3 days: still on sale');
+      expect(p.status, ParcelState.listed);
+      time = time.add(const Duration(milliseconds: 1));
+      s.closeOldItems();
+      expect(i.status, ItemStatus.back, reason: 'exactly 3 days: over');
+      expect(p.status, ParcelState.authorized, reason: 'the parcel moves with the listing');
+      expect(s.historyOf(p).last.note, 'The days on sale are over. Back with the seller.');
+    });
+
+    test('expiry then relisting: the same parcel goes on sale again with no new document, and the history shows each step', () async {
+      final p = await listedParcel();
+      final i = s.listingOf(p)!;
+      time = time.add(const Duration(days: 4));
+      s.closeOldItems();
+      expect(p.status, ParcelState.authorized);
+      await s.sellAgain(i);
+      expect(i.status, ItemStatus.live);
+      expect(p.status, ParcelState.listed);
+      expect([for (final e in s.historyOf(p)) e.to], [
+        ParcelState.registered, ParcelState.awaitingEvidence, ParcelState.underReview, ParcelState.authorized,
+        ParcelState.listed, ParcelState.authorized, ParcelState.listed,
+      ], reason: 'expired, then listed again. No new document was asked for');
+    });
+
+    test('a COD listing that did not sell is not refused: it goes back with its one approved document, and is put on sale again', () async {
+      final p = await listedParcel();
+      final i = s.listingOf(p)!;
+      time = time.add(const Duration(days: 4));
+      s.closeOldItems();
+      expect(p.status, ParcelState.authorized);
+      expect(s.documentsOf(p), hasLength(1), reason: 'the approved document is still the only one');
       await s.sellAgain(i);
       expect(p.status, ParcelState.listed);
+    });
+
+    test('relisting an expired parcel closes its old listing: the parcel has one listing', () async {
+      final p = await listedParcel();
+      time = time.add(const Duration(days: 4));
+      s.closeOldItems();
+      await s.listParcel(p, category: categories.first, condition: conditions.first, oldPrice: '1000', newPrice: '700');
+      expect(p.status, ParcelState.listed);
+      final mine = s.items.where((x) => x.parcelId == p.id).toList();
+      expect(mine.where((x) => x.status == ItemStatus.back), isEmpty, reason: 'the old listing is closed');
+      expect(mine.where((x) => x.status != ItemStatus.removed), hasLength(1));
+      expect(s.listingOf(p)!.newPrice, 700, reason: 'the new price is used');
+    });
+
+    test('a returned own-stock item goes back to approved, and is put on sale again with no document', () async {
+      await login(seller);
+      await addShirt(s.me!.cityId);
+      final i = s.myItems.first, p = s.parcel(i.parcelId!);
+      await login(buyer);
+      await s.order(i, 'House 1, Test Street');
+      await login(seller);
+      for (final step in [OrderStatus.accepted, OrderStatus.sent, OrderStatus.returned]) {
+        await s.moveOrder(s.mySales.first, step);
+      }
+      expect(p.status, ParcelState.authorized, reason: 'own stock needs no document after a return');
+      await s.sellAgain(i);
+      expect(p.status, ParcelState.listed);
+      expect(i.status, ItemStatus.live);
+    });
+
+    test('a parcel with an order cannot be sold again or re-listed: the parcel is sold, not approved', () async {
+      final p = await listedParcel();
+      final i = s.listingOf(p)!;
+      await login(buyer);
+      await s.order(i, 'House 1, Test Street');
+      await login(seller);
+      expect(p.status, ParcelState.sold);
+      await expectLater(() => s.sellAgain(i), refused);
+      await expectLater(() => s.listParcel(p, category: categories.first, condition: conditions.first, oldPrice: '1000', newPrice: '600'), refused);
+      expect(s.items.where((x) => x.parcelId == p.id && x.status != ItemStatus.removed), hasLength(1));
+    });
+
+    test('own stock needs the declaration: without it nothing is saved, in either route', () async {
+      await login(seller);
+      final items = s.items.length, parcels = s.parcels.length;
+      await expectLater(
+        () => s.addItem(title: 'Test shirt', category: 'Clothes', condition: conditions[0], cityId: s.me!.cityId, oldPrice: '1000', newPrice: '600'),
+        refused,
+      );
+      await expectLater(() => s.registerParcel(source: ParcelSource.inventory, title: 'My own shirts', cityId: s.me!.cityId), refused);
+      expect(s.items.length, items, reason: 'nothing saved');
+      expect(s.parcels.length, parcels, reason: 'nothing saved');
+    });
+
+    test('both own-stock routes give the same result: a parcel with a declaration, on sale at once, no document', () async {
+      await login(seller);
+      await addShirt(s.me!.cityId);
+      final fromShop = s.parcel(s.myItems.first.parcelId!);
+      await s.registerParcel(source: ParcelSource.inventory, title: 'My own shirts', cityId: s.me!.cityId, declared: true);
+      final fromParcels = s.myParcels.first;
+      await s.listParcel(fromParcels, category: categories.first, condition: conditions.first, oldPrice: '1000', newPrice: '600');
+      for (final p in [fromShop, fromParcels]) {
+        expect(p.source, ParcelSource.inventory);
+        expect(p.status, ParcelState.listed);
+        expect(p.declaredAt, greaterThan(0), reason: 'the declaration is kept');
+        expect(s.documentsOf(p), isEmpty);
+      }
+    });
+
+    test('a COD parcel is never made own stock, and a declaration does not skip the document', () async {
+      await login(seller);
+      await s.registerParcel(source: ParcelSource.codReturn, title: 'Refused lawn shoes', courier: 'Leopards', trackingRef: 'LC998877', cityId: s.me!.cityId, declared: true);
+      final p = s.myParcels.first;
+      expect(p.status, ParcelState.awaitingEvidence);
+      expect(p.declaredAt, 0, reason: 'a COD parcel has no own-stock declaration');
+      await expectLater(() => s.listParcel(p, category: categories.first, condition: conditions.first, oldPrice: '1000', newPrice: '600'), refused);
+    });
+
+    test('the courier and tracking number cannot change after a document was sent, but the name can (regression)', () async {
+      final p = await sentParcel();
+      await expectLater(() => s.updateParcel(p, title: 'Refused lawn shoes', courier: 'TCS', trackingRef: 'TC000111'), refused);
+      expect(p.trackingRef, 'LC998877', reason: 'the checked tracking number is unchanged');
+      await s.updateParcel(p, title: 'Lawn shoes, checked', courier: 'Leopards', trackingRef: 'LC998877');
+      expect(p.title, 'Lawn shoes, checked');
+    });
+
+    test('a rejected parcel may change its tracking number before it takes a new document', () async {
+      final p = await sentParcel();
+      await login(admin);
+      await s.reviewEvidence(s.documentsOf(p).first, approve: false, note: 'Wrong tracking number on the letter');
+      await login(seller);
+      await s.updateParcel(p, title: 'Refused lawn shoes', courier: 'Leopards', trackingRef: 'LC111222');
+      expect(p.trackingRef, 'LC111222');
+    });
+
+    test('the same picture cannot be used for a second document, so an approved document cannot be sent again', () async {
+      final p = await sentParcel();
+      final other = await registerCod(title: 'Other shoes');
+      await expectLater(() => s.addEvidence(other, EvidenceKind.courierRelease, picture), refused);
+      expect(other.status, ParcelState.awaitingEvidence);
+      expect(s.documentsOf(p), hasLength(1));
+    });
+
+    test('existing orders and old listings: an old listing without a parcel can still be bought and cancelled, and no parcel is touched', () async {
+      await login(seller);
+      final old = Item(
+        id: 'old-listing-2', sellerId: s.me!.id, cityId: s.me!.cityId, title: 'Old shoes', category: categories.first, condition: conditions.first,
+        oldPrice: 1000, newPrice: 600, status: ItemStatus.live, liveAt: s.now,
+      );
+      s.items.add(old);
+      final events = s.parcelEvents.length;
+      await login(buyer);
+      await s.order(old, 'House 1, Test Street');
+      expect(old.status, ItemStatus.sold);
+      final order = s.orders.firstWhere((o) => o.itemId == old.id);
+      await s.moveOrder(order, OrderStatus.cancelled);
+      expect(old.status, ItemStatus.live, reason: 'cancelled: back on sale, as before');
+      expect(old.parcelId, isNull);
+      expect(s.parcelEvents.length, events, reason: 'no parcel history was written for an old listing');
+    });
+
+    test('the listing moves are the ones the database allows: no sale of a removed item, and no removal of a sold one', () {
+      expect(Store.listingMoves.contains((ItemStatus.sold, ItemStatus.removed)), isFalse);
+      expect(Store.listingMoves.contains((ItemStatus.removed, ItemStatus.live)), isFalse);
+      expect(Store.listingMoves.contains((ItemStatus.back, ItemStatus.sold)), isFalse);
     });
   });
 }

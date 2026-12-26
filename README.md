@@ -53,10 +53,11 @@ admin 03005550101, seller 03005550102, buyer 03005550104.
 
 **Built (in the code):**
 - All pages for buyer, seller and admin.
-- Rules in `Store`, with 49 tests.
+- Rules in `Store`, with 59 tests.
 - Four cities: Karachi, Lahore, Islamabad, Peshawar. The admin can add more.
 - Demo mode, with data on one device.
-- Parcels (stage 2): a seller registers a refused COD parcel, sends a courier document or photo, an admin approves it, and the seller lists it. Ordinary stock works as before. The online part is in the SQL files only, until the owner runs `update_1.sql`.
+- Parcels (stage 2): a seller registers a refused COD parcel, sends a courier release or a photo of the parcel with its label, an admin approves it, and the seller lists it. A rejected document needs a reason, and the seller can send another one. Own stock is a parcel with no document step, after a tick box declaration, and every listing comes from a parcel (the database refuses a new listing without one). Refused parcels are sold only from My parcels. The online part is in the SQL files only, until the owner runs `update_1.sql`. Full rules: [AGENTS.md](AGENTS.md), section 4.
+- Own stock needs a tick box declaration. It records the seller's promise; it does not prove ownership. Expiry, returns and relisting keep the parcel and its listing in step. Admin removals: a custody reason rejects the parcel (new document and approval); other reasons return it to approved. No stage 2 SQL has run on the real database. See [supabase/README.md](supabase/README.md).
 - Online mode with Supabase: tables, rules, functions, photos, email and password, email codes. The code is tested against a local copy of the Supabase login server and data API. The owner's real project is connected, and only reading from it was tested.
 - Google and Facebook login. The code is ready, but it works only after the provider is switched on in Supabase.
 - A closed city does not stop a member from saving their own profile. Other closed cities cannot be chosen.
@@ -69,11 +70,11 @@ admin 03005550101, seller 03005550102, buyer 03005550104.
 - Testing on a real Android phone and iPhone.
 
 ## Tests
-- `flutter test` runs everything. The run has 123 tests: 49 rule tests, 12 online tests, 22 SQL file checks and 40 page runs at 340, 390 and 1280 pixels.
-- `test/store_test.dart`: 49 tests of the rules in `Store`, including the picture limits, the closed-city fix, the exact 3-day expiry, the demo shop expiry and the parcel rules.
-- `test/online_test.dart`: 12 tests of the online logic, against a stub database. No real Supabase is used.
-- `test/pages_test.dart`: 20 test blocks, which make 40 runs. Each test that checks the screen layout runs once at 340, once at 390 and once at 1280 pixels, and the other tests run once.
-- `test/sql_rules_test.dart`: 22 tests that read the SQL files and do not run SQL. Comments are removed first, and each condition is matched as a whole. They check that `update_1.sql` matches `setup.sql`, the closed-city condition, the fee and the days against `config.dart`, that every function has `GRANT EXECUTE ... TO authenticated` (a revoke does not count), that `update_1.sql` grants `add_item`, the Storage bucket limit, the `add_item` photo check, that the size is cast only inside the numeric guard, the `set_my_photo` decode and byte limit, a table of intended results for missing, malformed and oversized sizes (this mirrors the SQL and is not a database test), the `sell_again` rule (back, or live past its days, open city, owner only) in both files, and that every action the app calls exists in the SQL.
+- `flutter test` runs everything. The latest run has 173 tests, and all pass. `flutter analyze` reports no issues.
+- `test/store_test.dart`: the rules in `Store`, including the picture limits, the exact 3-day expiry, and every parcel move: documents, rejection and resubmission, approval, listing, expiry and relisting, cancel, return, removal, the own-stock declaration, the tracking lock and the one-picture rule.
+- `test/online_test.dart`: tests of the online logic, against a stub database. No real Supabase is used.
+- `test/pages_test.dart`: page tests at 340, 390 and 1280 pixels.
+- `test/sql_rules_test.dart`: static tests that read the SQL files and do not run SQL. They check that `update_1.sql` matches `setup.sql`, the grants and revokes, the parcel move table against `Store`, the listing moves against `Store`, the source checks, the expiry, the search paths and the migration pre-checks.
 
 **Not verified:** the SQL rules are not run in a database by any test. The database behaviour tests are planned. See "Testing the database" in `supabase/README.md`.
 

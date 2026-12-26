@@ -24,10 +24,17 @@ void addSampleData(Store s) {
 
   member('Sample Seller 3', '03005550105', Role.seller, khi, const Business(name: 'Chamak Shoes', about: 'Shoes for children and adults', location: 'Sample shop 3, Karachi', link: 'chamakshoes.example.com'), Check.waiting);
 
+  // Every sample listing comes from its own parcel (own stock), as the real add_item makes it.
   Item item(Member seller, City c, String category, String photo, String title, int before, int after, int condition, [ItemStatus status = ItemStatus.live]) {
+    final p = Parcel(
+      id: s.newId(), sellerId: seller.id, source: ParcelSource.inventory, title: title, courier: '', trackingRef: '', cityId: c.id,
+      status: status == ItemStatus.sold ? ParcelState.sold : ParcelState.listed, at: s.now, declaredAt: s.now, declaredTerms: ownStockTermsVersion,
+    );
+    s.parcels.add(p);
+    s.put('parcels', p.toRow());
     final i = Item(
       id: s.newId(), sellerId: seller.id, cityId: c.id, category: category, title: title, oldPrice: before, newPrice: after,
-      condition: conditions[condition], photo: 'asset:$photo', status: status, liveAt: s.now,
+      condition: conditions[condition], photo: 'asset:$photo', status: status, liveAt: s.now, parcelId: p.id,
     );
     s.items.add(i);
     s.put('items', i.toRow());

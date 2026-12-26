@@ -177,7 +177,11 @@ class Store extends ChangeNotifier {
   bool can(Can what) => me?.role.can.contains(what) ?? false;
 
   /// On sale: live, not past its 3 days (the same test as over() in SQL), city open, seller active and verified.
-  bool _onSale(Item i) => i.status == ItemStatus.live && !i.expiredAt(now) && city(i.cityId).open && member(i.sellerId).canSellNow;
+  bool _onSale(Item i) =>
+      i.status == ItemStatus.live && !i.expiredAt(now) && city(i.cityId).open && member(i.sellerId).canSellNow && _parcelListed(i);
+
+  /// A listing with a parcel is on sale only while its parcel is listed (same check as place_order in SQL).
+  bool _parcelListed(Item i) => i.parcelId == null || parcels.where((p) => p.id == i.parcelId).firstOrNull?.status == ParcelState.listed;
 
   List<Item> shop({String? cityId, String? category, String search = ''}) {
     final words = search.trim().toLowerCase();
@@ -491,32 +495,53 @@ class Store extends ChangeNotifier {
   }
 
   // ---- Items ----
+  /// Ordinary stock. Every listing comes from a parcel, so this makes the seller's own stock parcel
+  /// (source inventory, no courier evidence, no admin approval) and puts it on sale at once.
+  /// Same as add_item in supabase/setup.sql. A refused or returned COD parcel never goes through here.
+  /// The seller must confirm [declared] (see [ownStockDeclaration]). This records the promise. It does not prove ownership.
   Future<void> addItem({
     required String title, required String category, required String condition, required String cityId,
-    required String oldPrice, required String newPrice, String photo = '',
+    required String oldPrice, required String newPrice, String photo = '', bool declared = false,
   }) {
     _need(Can.sell);
     _needVerified();
+    _needDeclared(declared);
     final before = _price(oldPrice, 'Old price'), after = _price(newPrice, 'New price');
     if (after >= before) throw Problem('The new price must be lower than the old price.');
     final checked = checkPhoto(photo, itemPhotoBytes);
+    final city = _openCity(cityId), name = _text(title, 'Item name', 3, 80);
+    final p = Parcel(
+      id: newId(), sellerId: me!.id, source: ParcelSource.inventory, title: name, courier: '', trackingRef: '', cityId: city,
+      status: ParcelState.registered, at: now, declaredAt: now, declaredTerms: ownStockTermsVersion,
+    );
     final i = Item(
-      id: newId(), sellerId: me!.id, cityId: _openCity(cityId), title: _text(title, 'Item name', 3, 80),
+      id: newId(), sellerId: me!.id, cityId: city, title: name, parcelId: p.id,
       category: category, condition: condition, oldPrice: before, newPrice: after, photo: checked, liveAt: now,
     );
     return _do('add_item', {
-      'item_title': i.title, 'item_category': category, 'item_condition': condition, 'city': cityId,
-      'price_before': before, 'price_now': after, 'item_photo': checked,
+      'item_title': name, 'item_category': category, 'item_condition': condition, 'city': city,
+      'price_before': before, 'price_now': after, 'item_photo': checked, 'item_terms_version': ownStockTermsVersion,
     }, () {
+      parcels.add(p);
+      _record(p, 'none', ParcelState.registered, 'Registered by the seller.');
+      _move(p, ParcelState.authorized, 'Own stock of the seller. No document needed.');
       items.add(i);
       put('items', i.toRow());
+      _move(p, ParcelState.listed, 'Listed for sale.');
     });
   }
 
+  /// Own stock needs the seller's confirmation first. A refused or returned COD parcel never uses this.
+  static void _needDeclared(bool declared) {
+    if (!declared) throw Problem('Please confirm that this is your own stock. Refused or returned parcels go in My parcels.');
+  }
+
+  /// A buyer reports a listing. The reason must be one of reportReasons (the same check as report_item in SQL).
   Future<void> report(Item i, String reason) {
     _need(Can.buy);
+    if (!reportReasons.contains(reason)) throw Problem('Choose a reason from the list.');
     if (reports.any((r) => !r.done && r.itemId == i.id && r.memberId == me!.id)) throw Problem('You already reported this item.');
-    final r = Report(id: newId(), itemId: i.id, memberId: me!.id, reason: _text(reason, 'Reason', 3, 300));
+    final r = Report(id: newId(), itemId: i.id, memberId: me!.id, reason: reason);
     return _do('report_item', {'item': i.id, 'why': r.reason}, () {
       reports.add(r);
       put('reports', r.toRow());
@@ -524,62 +549,112 @@ class Store extends ChangeNotifier {
     });
   }
 
-  /// Closes every open report on the same item.
-  Future<void> closeReport(Report report, {required bool removeItem}) {
+  /// Closes every open report on the same item. Removing the listing needs a reason for the seller (3 to 200 letters).
+  /// The kind is worked out first, from the open reports, and the listing changes in the same step (same as close_report in SQL).
+  Future<void> closeReport(Report report, {required bool removeItem, String reason = ''}) {
     _need(Can.manage);
-    return _do('close_report', {'report': report.id, 'remove_item': removeItem}, () {
+    final why = removeItem ? _text(reason, 'Reason for the seller', 3, 200) : '';
+    return _do('close_report', {'report': report.id, 'remove_item': removeItem, 'seller_reason': why}, () {
       final i = item(report.itemId);
+      final kind = removeItem ? removalKindFor(i.id) : null;
       for (final r in openReports.where((r) => r.itemId == i.id)) {
         r.done = true;
         put('reports', r.toRow());
       }
-      if (removeItem && (i.status == ItemStatus.live || i.status == ItemStatus.back)) _setItem(i, ItemStatus.removed);
+      if (removeItem && (i.status == ItemStatus.live || i.status == ItemStatus.back)) {
+        _setItem(i, ItemStatus.removed, kind: kind, reason: why);
+      }
     });
   }
 
+  /// The kind of an admin removal, from the open reports of the item. Any custody (or unknown) reason makes it custody.
+  /// Conduct beats listing. With no open report at all, it is custody. The same rule as private.removal_kind in SQL.
+  RemovalKind removalKindFor(String itemId) {
+    final kinds = openReports.where((r) => r.itemId == itemId).map((r) => RemovalKind.ofReason(r.reason)).toList();
+    if (kinds.any((k) => k == null || k == RemovalKind.custody)) return RemovalKind.custody;
+    if (kinds.contains(RemovalKind.conduct)) return RemovalKind.conduct;
+    if (kinds.contains(RemovalKind.listing)) return RemovalKind.listing;
+    return RemovalKind.custody;
+  }
+
   /// Same rule as sell_again in supabase/setup.sql: own item, open city, and back or past its days on sale.
+  /// A returned COD parcel waits for a new document, so it cannot be put on sale until an admin approves one.
   Future<void> sellAgain(Item i) {
     _need(Can.sell);
     _needVerified();
+    closeOldItems(); // the same first step as the SQL
     final cityOpen = cities.any((c) => c.id == i.cityId && c.open);
+    if (i.sellerId == me!.id && i.parcelId == null) throw Problem('This old listing has no parcel. Add the item again as your own stock.');
     if (i.sellerId != me!.id || !cityOpen || !i.canSellAgainAt(now)) throw Problem('This item cannot be put on sale again.');
+    if (i.status == ItemStatus.back && parcel(i.parcelId!).status == ParcelState.awaitingEvidence) {
+      throw Problem('This parcel needs a new document first. Send one from My parcels.');
+    }
     return _do('sell_again', {'item': i.id}, () => _setItem(i, ItemStatus.live));
   }
 
-  /// A parcel that did not sell in time goes back to the seller. Exactly 3 days counts as over (same as Item.expiredAt and SQL).
-  /// The parcel does not change here: in SQL an expired item keeps its status, and only the server's 'back' moves a parcel.
+  /// A listing whose days on sale are over goes back to the seller. Exactly 3 days counts as over (same as Item.expiredAt and SQL).
+  /// Its parcel goes back to 'authorized' at once (same as the expiry in SQL). Online, the server does this on each load.
   void closeOldItems() {
     if (isOnline) return; // the server does this
     for (final i in items) {
-      if (i.status == ItemStatus.live && i.expiredAt(now)) _setItem(i, ItemStatus.back, follow: false);
+      if (i.status == ItemStatus.live && i.expiredAt(now)) _setItem(i, ItemStatus.back);
     }
   }
 
-  void _setItem(Item i, ItemStatus status, {bool follow = true}) {
+  /// Changes the status of a listing. The parcel moves first, so a refused move leaves the listing unchanged.
+  /// [kind] and [reason] are set only by an admin removal (closeReport). Any other change clears them.
+  void _setItem(Item i, ItemStatus status, {bool follow = true, RemovalKind? kind, String reason = ''}) {
     final from = i.status;
+    if (follow && i.parcelId != null && from != status) _followParcel(i, from, status, kind: kind, reason: reason);
     i.status = status;
     if (status == ItemStatus.live) i.liveAt = now;
-    if (follow && i.parcelId != null && from != status) _followParcel(i, from, status);
     put('items', i.toRow());
   }
 
-  /// The same moves as the trigger follow_listing in supabase/setup.sql. A listing's status moves its parcel.
-  void _followParcel(Item i, ItemStatus from, ItemStatus to) {
+  /// The listing moves allowed for a listing with a parcel. The same as the trigger follow_listing in supabase/setup.sql.
+  static const listingMoves = <(ItemStatus, ItemStatus)>{
+    (ItemStatus.live, ItemStatus.sold), (ItemStatus.sold, ItemStatus.live), (ItemStatus.sold, ItemStatus.back),
+    (ItemStatus.back, ItemStatus.live), (ItemStatus.live, ItemStatus.back), (ItemStatus.live, ItemStatus.removed),
+    (ItemStatus.back, ItemStatus.removed),
+  };
+
+  /// A listing's status moves its parcel. The same moves as the trigger follow_listing in supabase/setup.sql.
+  /// Only an admin removal of kind custody rejects the parcel. Any other removal does not reject it (see the table in SQL).
+  void _followParcel(Item i, ItemStatus from, ItemStatus to, {RemovalKind? kind, String reason = ''}) {
+    if (!listingMoves.contains((from, to))) throw Problem('This listing cannot go from ${from.name} to ${to.name}.');
     final p = parcel(i.parcelId!);
-    ParcelState? target;
-    var why = '';
-    if (from == ItemStatus.live && to == ItemStatus.sold) {
-      (target, why) = (ParcelState.sold, 'Order placed.');
-    } else if (from == ItemStatus.sold && to == ItemStatus.live) {
-      (target, why) = (ParcelState.listed, 'Order cancelled. Back on sale.');
-    } else if (from == ItemStatus.sold && to == ItemStatus.back) {
-      (target, why) = (ParcelState.returnedToSeller, 'Order returned to the seller.');
-    } else if (from == ItemStatus.back && to == ItemStatus.live && p.status == ParcelState.returnedToSeller) {
-      (target, why) = (ParcelState.listed, 'Listed again.');
-    } else if (to == ItemStatus.removed) {
-      (target, why) = (ParcelState.authorized, 'Listing removed by the admin.');
+    // Same test as the trigger: a removal with no kind, or with custody, is treated as custody.
+    final custody = kind != RemovalKind.conduct && kind != RemovalKind.listing;
+    switch ((from, to)) {
+      case (ItemStatus.live, ItemStatus.sold):
+        _move(p, ParcelState.sold, 'Order placed.');
+      case (ItemStatus.sold, ItemStatus.live):
+        _move(p, ParcelState.listed, 'Order cancelled. Back on sale.');
+      case (ItemStatus.sold, ItemStatus.back):
+        _move(p, ParcelState.returnedToSeller, 'Order returned to the seller.');
+        if (p.source == ParcelSource.codReturn) {
+          _move(p, ParcelState.awaitingEvidence, 'Returned. A new courier release or photo is needed before it can be sold again.');
+        } else {
+          _move(p, ParcelState.authorized, 'Own stock back with the seller. No document needed.');
+        }
+      case (ItemStatus.back, ItemStatus.live):
+        _move(p, ParcelState.listed, 'Listed again.');
+      case (ItemStatus.live, ItemStatus.back):
+        _move(p, ParcelState.authorized, 'The days on sale are over. Back with the seller.');
+      case (ItemStatus.live, ItemStatus.removed):
+        if (custody) {
+          _move(p, ParcelState.rejected, 'Removed by the admin for a custody concern. Reason: $reason');
+        } else {
+          _move(p, ParcelState.authorized, 'Removed by the admin. Reason: $reason');
+        }
+      case (ItemStatus.back, ItemStatus.removed):
+        // Only an admin custody removal moves an authorized parcel. An old listing closed when the seller lists again has no kind, so nothing moves.
+        if (kind == RemovalKind.custody && p.status == ParcelState.authorized) {
+          _move(p, ParcelState.rejected, 'Removed by the admin for a custody concern. Reason: $reason');
+        }
+      default:
+        break; // not reached: listingMoves allows nothing else
     }
-    if (target != null) _move(p, target, why);
   }
 
   // ---- Parcels ----
@@ -592,9 +667,10 @@ class Store extends ChangeNotifier {
     (ParcelState.underReview, ParcelState.authorized), (ParcelState.underReview, ParcelState.rejected),
     (ParcelState.rejected, ParcelState.underReview),
     (ParcelState.authorized, ParcelState.listed),
-    (ParcelState.listed, ParcelState.sold), (ParcelState.listed, ParcelState.authorized),
+    (ParcelState.listed, ParcelState.sold), (ParcelState.listed, ParcelState.authorized), (ParcelState.listed, ParcelState.rejected),
+    (ParcelState.authorized, ParcelState.rejected),
     (ParcelState.sold, ParcelState.listed), (ParcelState.sold, ParcelState.returnedToSeller),
-    (ParcelState.returnedToSeller, ParcelState.listed), (ParcelState.returnedToSeller, ParcelState.authorized),
+    (ParcelState.returnedToSeller, ParcelState.awaitingEvidence), (ParcelState.returnedToSeller, ParcelState.authorized),
   };
 
   /// A parcel the person may see: its own seller's parcel, or any parcel for the admin. Buyers get a Problem.
@@ -653,6 +729,12 @@ class Store extends ChangeNotifier {
   /// Checks the move, then records it.
   void _move(Parcel p, ParcelState to, String why) {
     if (!parcelMoves.contains((p.status, to))) throw Problem('This parcel cannot go from ${p.status.label} to ${to.label}.');
+    // Only a COD parcel waits for a document. Only ordinary stock is ready without one. (Same as parcel_go in SQL.)
+    if (to == ParcelState.awaitingEvidence && p.source != ParcelSource.codReturn) throw Problem('Only a COD parcel waits for a document.');
+    final fromNew = p.status == ParcelState.registered || p.status == ParcelState.returnedToSeller;
+    if (to == ParcelState.authorized && fromNew && p.source != ParcelSource.inventory) {
+      throw Problem('A COD parcel needs an approved document before it can be sold.');
+    }
     if (p.status == ParcelState.underReview && to == ParcelState.authorized && !evidence.any((e) => e.parcelId == p.id && e.review == ReviewStatus.approved)) {
       throw Problem('A document must be approved before this parcel can be sold.');
     }
@@ -661,20 +743,28 @@ class Store extends ChangeNotifier {
 
   /// Step 1: the seller registers a parcel. A refused or returned COD parcel waits for a document.
   /// The seller's own stock is ready at once. Courier and tracking are only for a COD parcel.
-  Future<void> registerParcel({required ParcelSource source, required String title, String courier = '', String trackingRef = '', required String cityId}) {
+  Future<void> registerParcel({
+    required ParcelSource source, required String title, String courier = '', String trackingRef = '', required String cityId, bool declared = false,
+  }) {
     _need(Can.sell);
     _needVerified();
+    if (source == ParcelSource.inventory) _needDeclared(declared);
     final city = _openCity(cityId), name = _text(title, 'Parcel name', 3, 80);
     final c = source == ParcelSource.codReturn ? _text(courier, 'Courier name', 2, 60) : '';
     final t = source == ParcelSource.codReturn ? _text(trackingRef, 'Tracking number', 3, 60) : '';
     final p = Parcel(
       id: newId(), sellerId: me!.id, source: source, title: name, courier: c, trackingRef: t, cityId: city, status: ParcelState.registered, at: now,
+      declaredAt: source == ParcelSource.inventory ? now : 0,
+      declaredTerms: source == ParcelSource.inventory ? ownStockTermsVersion : '',
     );
-    return _do('register_parcel', {'parcel_source': source.wire, 'parcel_courier': c, 'parcel_tracking': t, 'parcel_title': name, 'parcel_city': city}, () {
+    return _do('register_parcel', {
+      'parcel_source': source.wire, 'parcel_courier': c, 'parcel_tracking': t, 'parcel_title': name, 'parcel_city': city,
+      'parcel_terms_version': source == ParcelSource.inventory ? ownStockTermsVersion : '',
+    }, () {
       parcels.add(p);
       _record(p, 'none', ParcelState.registered, 'Registered by the seller.');
       if (source == ParcelSource.codReturn) {
-        _move(p, ParcelState.awaitingEvidence, 'Waiting for a courier document or a photo.');
+        _move(p, ParcelState.awaitingEvidence, 'Waiting for a courier release or a photo.');
       } else {
         _move(p, ParcelState.authorized, 'Own stock of the seller. No document needed.');
       }
@@ -690,6 +780,11 @@ class Store extends ChangeNotifier {
     final name = _text(title, 'Parcel name', 3, 80);
     final c = p.source == ParcelSource.codReturn ? _text(courier, 'Courier name', 2, 60) : '';
     final t = p.source == ParcelSource.codReturn ? _text(trackingRef, 'Tracking number', 3, 60) : '';
+    // Once a document is sent, the courier and tracking number are what the admin checks. They cannot change then.
+    final checkedBefore = p.status != ParcelState.registered && p.status != ParcelState.awaitingEvidence && p.status != ParcelState.rejected;
+    if (checkedBefore && (c != p.courier || t != p.trackingRef)) {
+      throw Problem('The courier and tracking number were checked with the document. They cannot change now.');
+    }
     return _do('update_parcel_details', {'parcel': p.id, 'parcel_courier': c, 'parcel_tracking': t, 'parcel_title': name}, () {
       p
         ..title = name
@@ -699,13 +794,15 @@ class Store extends ChangeNotifier {
     });
   }
 
-  /// Step 2: the seller sends a picture of a courier document, or of the parcel. The parcel then waits for the admin.
+  /// Step 2: the seller sends a courier release or a photo of the parcel. The parcel then waits for the admin.
+  /// A rejected parcel takes a new document the same way (resubmission).
   Future<void> addEvidence(Parcel p0, EvidenceKind kind, String photo) {
     final p = _mineParcel(p0.id);
     _needVerified();
     if (p.status != ParcelState.awaitingEvidence && p.status != ParcelState.rejected) throw Problem('No document is needed for this parcel now.');
     if (photo.isEmpty) throw Problem('Choose a picture of the document.');
     final checked = checkPhoto(photo, parcelEvidenceBytes);
+    if (evidence.any((x) => x.file == checked)) throw Problem('This picture was already sent. Choose a new one.');
     final e = ParcelEvidence(id: newId(), parcelId: p.id, uploaderId: me!.id, kind: kind, file: checked, at: now);
     return _do('add_parcel_evidence', {'parcel': p.id, 'evidence_kind': kind.wire, 'evidence_file': checked}, () {
       evidence.add(e);
@@ -715,7 +812,7 @@ class Store extends ChangeNotifier {
   }
 
   /// The admin approves or rejects a document. An approved document lets the parcel be listed.
-  /// The admin never reviews a document from their own account.
+  /// The admin never reviews a document from their own account. A rejection must say why, so the seller knows what to send.
   Future<void> reviewEvidence(ParcelEvidence e, {required bool approve, String note = ''}) {
     _need(Can.manage);
     if (e.uploaderId == me!.id) throw Problem('Your account cannot do this.');
@@ -723,6 +820,7 @@ class Store extends ChangeNotifier {
     final p = parcel(e.parcelId), to = approve ? ParcelState.authorized : ParcelState.rejected;
     if (!parcelMoves.contains((p.status, to))) throw Problem('This parcel cannot go from ${p.status.label} to ${to.label}.');
     final comment = _text(note, 'Note', 0, 300);
+    if (!approve && comment.trim().length < 3) throw Problem('Write a short reason for the seller, 3 letters or more.');
     return _do('review_parcel_evidence', {'evidence': e.id, 'approve': approve, 'review_comment': comment}, () {
       e
         ..review = approve ? ReviewStatus.approved : ReviewStatus.rejected
@@ -742,7 +840,9 @@ class Store extends ChangeNotifier {
     if (after >= before) throw Problem('The new price must be lower than the old price.');
     final checked = checkPhoto(photo, itemPhotoBytes);
     _openCity(p.cityId);
-    if (listingOf(p) != null) throw Problem('This parcel is already on sale.');
+    if (items.any((x) => x.parcelId == p.id && (x.status == ItemStatus.live || x.status == ItemStatus.sold))) {
+      throw Problem('This parcel is already on sale.');
+    }
     final i = Item(
       id: newId(), sellerId: me!.id, cityId: p.cityId, title: p.title, category: _text(category, 'Type', 1, 40),
       condition: _text(condition, 'Condition', 1, 40), oldPrice: before, newPrice: after, photo: checked, liveAt: now, parcelId: p.id,
@@ -750,6 +850,10 @@ class Store extends ChangeNotifier {
     return _do('add_parcel_listing', {
       'parcel': p.id, 'item_category': category, 'item_condition': condition, 'price_before': before, 'price_now': after, 'item_photo': checked,
     }, () {
+      // An old listing of this parcel that ran out is closed first, so the parcel has one listing at a time (same as SQL).
+      for (final old in items.where((x) => x.parcelId == p.id && x.status == ItemStatus.back).toList()) {
+        _setItem(old, ItemStatus.removed);
+      }
       items.add(i);
       put('items', i.toRow());
       _move(p, ParcelState.listed, 'Listed for sale.');

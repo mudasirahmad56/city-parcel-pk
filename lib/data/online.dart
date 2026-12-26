@@ -17,7 +17,7 @@ class SupabaseDatabase implements Database {
 
   static const _item = 'id,sellerId:seller_id,cityId:city_id,title,category,condition,oldPrice:old_price,newPrice:new_price,photo,status,over,liveAt:live_at,created_at,parcelId:parcel_id';
   // Parcels: the database gives only what the person may see (the seller of a parcel, or the admin).
-  static const _parcel = 'id,sellerId:seller_id,source,title,courier,trackingRef:tracking_ref,cityId:city_id,status,at:created_at';
+  static const _parcel = 'id,sellerId:seller_id,source,title,courier,trackingRef:tracking_ref,cityId:city_id,status,at:created_at,declaredAt:declared_at,declaredTerms:declared_terms';
   static const _event = 'id,parcelId:parcel_id,from:from_status,to:to_status,note,at:created_at';
   static const _evidence = 'id,parcelId:parcel_id,uploaderId:uploader_id,kind,file,review:review_status,reviewNote:review_note,at:created_at';
 
@@ -30,6 +30,11 @@ class SupabaseDatabase implements Database {
 
   @override
   Future<Map<String, List<Json>>> load() async {
+    // Listings whose days are over go back to their parcels first. Each load does this, so the parcels stay in step.
+    // If the server does not have this function yet (an old project), reading still works.
+    try {
+      await _client.rpc<void>('close_expired_items');
+    } catch (_) {}
     final user = _client.auth.currentUser?.id;
     final [cities, live, sellers, members, orders, reports, notices] = await Future.wait<List<Json>>([
       _client.from('cities').select('id,name,urdu,open').order('created_at', ascending: true).order('name', ascending: true),
@@ -77,7 +82,7 @@ class SupabaseDatabase implements Database {
       'orders': orders.reversed.where((o) => o['item'] != null).toList(),
       'reports': reports.where((r) => r['item'] != null).toList(),
       'notices': noticeRows(notices),
-      'parcels': [for (final p in parcels) {...p, 'at': _ms(p['at'])}],
+      'parcels': [for (final p in parcels) {...p, 'at': _ms(p['at']), 'declaredAt': p['declaredAt'] == null ? 0 : _ms(p['declaredAt'])}],
       'parcel_events': [for (final e in events) {...e, 'at': _ms(e['at'])}],
       'parcel_evidence': [for (final e in evidence) {...e, 'at': _ms(e['at'])}],
       if (fees != null) 'fees': [{'total': fees}],

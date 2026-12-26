@@ -17,11 +17,11 @@ City Parcel PK is a Flutter app for Pakistan. When a customer refuses a cash on 
 | Part | State |
 |---|---|
 | All pages, for buyer, seller and admin | Implemented |
-| Rules (who can do what) | Implemented. 49 rule tests in `test/store_test.dart` |
-| Parcels: refused COD parcels, documents, admin review, listing | Implemented in `Store`, the screens and the demo, with tests in `test/store_test.dart`. The SQL (part 7 of `setup.sql` and `update_1.sql`) is written and checked by reading tests. Not run on the real Supabase project |
+| Rules (who can do what) | Implemented. 59 rule tests in `test/store_test.dart` |
+| Parcels: refused COD parcels, documents, admin review, listing, expiry and returns, own-stock declaration | Implemented in `Store`, the screens and the demo, with tests in `test/store_test.dart`. The SQL (part 7 of `setup.sql`; `update_1.sql` is the same file plus the columns an old project lacks) is written and checked by reading tests in `test/sql_rules_test.dart`. Not run on the real Supabase project. Not run in PostgreSQL by any test |
 | Picture size limits, checked in `Store` | Implemented. Tests in `test/store_test.dart` |
 | A member keeps their own closed city when saving the profile | Implemented in `Store`, `supabase/setup.sql` and `supabase/update_1.sql`. The real Supabase project still needs `update_1.sql` run again. Not run there yet |
-| The SQL files agree with each other and with `config.dart` | Checked by 22 tests that read the files, with comments removed first (`test/sql_rules_test.dart`). These tests do not run SQL |
+| The SQL files agree with each other and with `config.dart` | Checked by tests that read the files, with comments removed first (`test/sql_rules_test.dart`). These tests do not run SQL |
 | Photo size limits in the database (Storage bucket, `add_item`, `set_my_photo`) | Implemented in `setup.sql` and `update_1.sql`. Not yet confirmed on the real Supabase project (see section 9) |
 | What the database functions do, tested in a real database | Planned. Not written and not run. See "Testing the database" in `supabase/README.md` |
 | Cities: Karachi, Lahore, Islamabad, Peshawar | Implemented |
@@ -89,17 +89,30 @@ City Parcel PK is a Flutter app for Pakistan. When a customer refuses a cash on 
 - The seller needs a mobile number to call. A buyer who joined with an email gives one with the order.
 
 ### Reports
-- A buyer can report an item: "Fake or wrong item", "Photo does not match", "Seller asked for money first", "Not allowed to be sold".
+- A buyer can report an item with one reason from `reportReasons` (`lib/config.dart`, the same list as `private.report_kind` in SQL). Custody: "Fake or wrong item", "Photo does not match", "Not allowed to be sold". Seller conduct: "Seller asked for money first". Listing: "Wrong price or description".
 - One buyer can have one open report for an item.
-- The admin either removes the item or closes the report. This closes all open reports on that item.
+- The admin either removes the item (with a reason of 3 to 200 letters, shown to the seller in the parcel history; stored in `item_removals`, readable only by the seller and the admin) or closes the report. This closes all open reports on that item. The kind of the removal comes from the open reports: any custody (or unknown) reason is custody; otherwise conduct beats listing. With no open report, it is custody.
+- Removal kinds: custody moves the parcel `listed` to `rejected`, or `authorized` to `rejected` when it is back with the seller. The seller needs a new document and admin approval before it can be listed again. Conduct and listing move the parcel `listed` to `authorized` (no new document). A back listing removed for a listing reason moves nothing. A removal with no kind moves nothing (old relisting path).
 
 ### Parcels (stage 2)
-- A parcel is a refused or returned COD parcel (`cod_return`), or the seller's own stock (`inventory`, ready at once). Ordinary stock has no parcel and works as before.
-- A COD parcel goes: registered, waiting for documents, under admin review, approved for sale (or rejected, then the seller sends a new document), listed, sold, and returned to the seller. The only moves are in `Store.parcelMoves`, the same as in `private.parcel_go` in SQL. A refusal, failed delivery or return never allows resale: an admin must approve a courier document or photo first.
+- A parcel is a refused or returned COD parcel (`cod_return`), or the seller's own stock (`inventory`, ready at once after the seller's declaration). Ordinary stock has no document step.
+- COD parcel moves (the only ones; `Store.parcelMoves` and `private.parcel_go` in SQL are the same table): registered, waiting for documents (`awaiting_evidence`), under admin review, approved (`authorized`) or rejected (then the seller sends another document), listed, sold, returned to the seller (`returned_to_seller`).
+- A returned COD parcel goes back to `awaiting_evidence`: it needs a new admin-approved document before it can be sold again. Own stock returned goes to `authorized` (no document). A returned COD parcel never goes straight to `listed`.
+- A listing that runs out (`live` to `back`, after `holdDays`) moves its parcel from `listed` to `authorized`. This is not a refusal, so the seller may put it on sale again with no new document.
+- Listing moves (`Store.listingMoves`, same as the trigger `private.follow_listing`): live to sold (parcel `sold`), sold to live (`listed`), sold to back (`returned_to_seller`, then `awaiting_evidence` or `authorized`), back to live (`listed`), live to back (`authorized`), live to removed (`authorized`, or `rejected` for custody), back to removed (`rejected` only for custody on an `authorized` parcel, else no move). Any other move is refused.
+- Expiry happens at the start of each write that needs it (`private.close_expired`) and each time the app loads (`close_expired_items`). The demo does it in `Store.closeOldItems`. Exactly 3 days counts as over.
+- Document kinds (`EvidenceKind`, and the check on `parcel_evidence.kind` in both SQL files): `courier_release` and `parcel_photo`. A refusal or failed-delivery notice is not a kind, and it never allows resale alone.
+- Admin review: approve only when the document shows the seller has the parcel, or the courier released or redirected it. A rejection needs a reason of 3 letters or more (`Store.reviewEvidence`, and `review_parcel_evidence` in SQL). A rejected parcel takes a new document, and the admin reviews that one too. A picture can be sent for one parcel only.
+- The courier and tracking number of a COD parcel cannot change once a document was sent (only while it is registered, waiting for a document or rejected). The title can change until the parcel is listed.
+- Own stock: a seller ticks the declaration (`ownStockDeclaration` in `lib/config.dart`) on "Own stock" or in My parcels. `add_item` and `register_parcel` refuse own stock without it, and the parcel stores `declared_at`. The tick records the seller's promise, with the Terms version (`ownStockTermsVersion`, same as `private.own_stock_terms()`), which is stored as `declared_terms`. It does NOT prove ownership.
+- Every listing comes from a parcel. The trigger `items_need_parcel` refuses a new listing without one, and only `add_item` and `add_parcel_listing` insert listings (both set `parcel_id`). One parcel has at most one listing that is not removed (unique index). `add_parcel_listing` refuses a parcel that is already on sale, and closes an old listing that ran out before it lists the parcel again.
+- A listing with a parcel is bought only while its parcel is `listed` (`Store.order` and `place_order`).
+- An old listing made before the parcel rule has no parcel. It is kept as it is (nothing is changed or deleted), it still shows and can still be bought, but it cannot be put on sale again (`sell_again` and `Store.sellAgain` refuse it). The seller adds the item again as own stock.
+- The admin is the only one who approves or rejects a document, and a rejection needs a reason.
+- Limit: no software can verify that a parcel is really the seller's own stock. A seller who lies can still declare a refused COD parcel as own stock. The compliance process is in section 9.
 - Only the seller of the parcel and the admin see its tracking number, documents and history. Buyers see the listing only.
-- One parcel has one listing on sale. A listing takes the parcel's name and city. A listing's status moves its parcel (orders, cancellation, return, removal), in both the demo and the database.
 - The history is append-only. Corrections are new events.
-- Demo: everything on the phone. Online: the database functions `register_parcel`, `update_parcel_details`, `add_parcel_evidence`, `review_parcel_evidence` and `add_parcel_listing`, and the private bucket `parcel-evidence`.
+- Demo: everything on the phone. Online: the database functions `register_parcel`, `update_parcel_details`, `add_parcel_evidence`, `review_parcel_evidence`, `add_parcel_listing`, `add_item` and `close_expired_items`, and the private bucket `parcel-evidence`.
 
 ## 5. Code map
 
@@ -123,7 +136,7 @@ City Parcel PK is a Flutter app for Pakistan. When a customer refuses a cash on 
 | `lib/picture.dart` | Makes a downloaded Facebook or Google photo small, as base64 |
 | `lib/screens/parcels.dart` | Parcel pages: the list, add a parcel, its detail with documents and history, send a document, list for sale, admin approve or reject |
 | `lib/screens/demo_accounts.dart` | The Demo button. Remove it before real use |
-| `test/store_test.dart` | Tests for the rules (49), including the picture limits, the exact 3-day expiry and the parcel rules |
+| `test/store_test.dart` | Tests for the rules, including the picture limits, the exact 3-day expiry and the parcel rules |
 | `test/online_test.dart` | Tests for the online logic, against a stub database (no real Supabase) |
 | `test/pages_test.dart` | Page tests at 340, 390 and 1280 pixels |
 | `test/sql_rules_test.dart` | Reads the SQL files and checks them against each other and `config.dart`. It does not run SQL |
@@ -208,7 +221,12 @@ One load gets what the member may see: at most 300 items on sale and 500 orders.
 - Google and Facebook: code is done. Still to do by the owner: turn on each provider in Supabase with its keys from the Google or Facebook console, add the redirect address, and test on a real Android phone and iPhone.
 - Privacy policy text is in `PrivacyPage` (`settings.dart`). The owner must check it before real use.
 - Photos of items that failed to save are not cleaned up. Evidence files of failed document sends are not cleaned up either.
-- Parcels: run `update_1.sql` on the real project and test the parcel flow with two phones. Courier integrations are not built.
+- Parcels: run `update_1.sql` on the real project and test the parcel flow with two phones. Courier integrations are not built. Until it is run, nothing of stage 2 is online.
+- Parcels, own-stock compliance: the declaration and its Terms version are built (section 4). The owner must check the Terms text in `about.dart`; the random review of own-stock listings per city is not built. The admin procedures are in `supabase/README.md`, "Compliance".
+- Parcels, admin removal: decided and built. Custody removals reject the parcel (new document and approval); conduct and listing removals return it to authorized. The owner should still confirm the reason list and that unknown reasons count as custody.
+- Parcels, database tests: the lifecycle and security rules are checked only by reading the SQL and by the Dart tests. They have not run in PostgreSQL. See "Testing the database" in `supabase/README.md`.
+- Parcels, old demo data: old demo listings without a parcel are kept, as online. They are not converted into parcels (see `supabase/README.md`, "Migration").
+- Parcels, update_1.sql: it stops with a message if an old project has a document of an old kind, own stock without a declaration, or own stock without a Terms version. Nothing is deleted for those. Nothing is deleted for that.
 - Database behaviour tests (run against a local Supabase, never the real project). Planned. See "Testing the database" in `supabase/README.md`.
 
 ### Keys

@@ -142,15 +142,14 @@ class _ReportForm extends StatefulWidget {
 }
 
 class _ReportFormState extends State<_ReportForm> with Busy {
-  static const reasons = ['Fake or wrong item', 'Photo does not match', 'Seller asked for money first', 'Not allowed to be sold'];
-  String reason = reasons.first;
+  String reason = reportReasons.first;
 
   @override
   Widget build(BuildContext context) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Text('What is wrong?', style: context.text.headlineMedium),
         Text(widget.item.title, style: context.text.bodyMedium?.copyWith(color: quiet)),
         const SizedBox(height: 10),
-        for (final r in reasons)
+        for (final r in reportReasons)
           Semantics(
             button: true, selected: r == reason,
             child: InkWell(

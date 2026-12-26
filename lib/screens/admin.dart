@@ -14,6 +14,65 @@ class AdminPage extends StatefulWidget {
   State<AdminPage> createState() => _AdminPageState();
 }
 
+/// One report from a buyer. Removing the item needs a reason, which the seller reads in the parcel history.
+class _ReportCard extends StatefulWidget {
+  const _ReportCard(this.store, this.report, {super.key});
+  final Store store;
+  final Report report;
+  @override
+  State<_ReportCard> createState() => _ReportCardState();
+}
+
+class _ReportCardState extends State<_ReportCard> {
+  final reason = TextEditingController();
+
+  @override
+  void dispose() {
+    reason.dispose();
+    super.dispose();
+  }
+
+  /// What removing this listing does to its parcel (the same rule as closeReport in the store).
+  String get _consequence => switch (widget.store.removalKindFor(widget.report.itemId)) {
+        RemovalKind.custody => 'The parcel needs a new courier document, and the admin must approve it, before it can be listed again.',
+        RemovalKind.conduct || RemovalKind.listing => 'The parcel goes back to the seller. No new document is needed.',
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final s = widget.store, r = widget.report;
+    final i = s.item(r.itemId);
+    return Panel(
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          SizedBox(width: 72, height: 72, child: ItemPicture(i.photo, radius: 13, pad: 4)),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(i.title, style: context.text.titleMedium),
+              const SizedBox(height: 6),
+              Tag(r.reason, color: warn, soft: true),
+            ]),
+          ),
+        ]),
+        const SizedBox(height: 10),
+        Fact('Seller', s.member(i.sellerId).shopName),
+        Fact('From', s.member(r.memberId).name),
+        const SizedBox(height: 10),
+        Field('Reason for the seller', reason),
+        Text(_consequence, style: context.text.bodySmall?.copyWith(color: quiet)),
+        const SizedBox(height: 10),
+        TwoButtons(
+          main: 'Remove item',
+          onMain: () => attempt(context, () => s.closeReport(r, removeItem: true, reason: reason.text), 'Item removed.'),
+          other: 'Item is fine',
+          onOther: () => attempt(context, () => s.closeReport(r, removeItem: false), 'Report closed.'),
+        ),
+      ]),
+    );
+  }
+}
+
 class _AdminPageState extends State<AdminPage> {
   int tab = 0;
 
@@ -116,30 +175,7 @@ class _AdminPageState extends State<AdminPage> {
   List<Widget> _reports(Store s) => [
         _head('Reports from buyers'),
         if (s.openReports.isEmpty) const Empty('No reports', 'You only need to look at an item when a buyer complains.', icon: Icons.flag_outlined),
-        for (final r in s.openReports)
-          Panel(
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Row(children: [
-                SizedBox(width: 72, height: 72, child: ItemPicture(s.item(r.itemId).photo, radius: 13, pad: 4)),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    Text(s.item(r.itemId).title, style: context.text.titleMedium),
-                    const SizedBox(height: 6),
-                    Tag(r.reason, color: warn, soft: true),
-                  ]),
-                ),
-              ]),
-              const SizedBox(height: 10),
-              Fact('Seller', s.member(s.item(r.itemId).sellerId).shopName),
-              Fact('From', s.member(r.memberId).name),
-              const SizedBox(height: 10),
-              TwoButtons(
-                main: 'Remove item', onMain: () => attempt(context, () => s.closeReport(r, removeItem: true), 'Item removed.'),
-                other: 'Item is fine', onOther: () => attempt(context, () => s.closeReport(r, removeItem: false), 'Report closed.'),
-              ),
-            ]),
-          ),
+        for (final r in s.openReports) _ReportCard(s, r, key: ValueKey(r.id)),
       ];
 
   Widget _row({required Widget lead, required String title, required String note, required bool on, required ValueChanged<bool> onChanged}) => MergeSemantics(

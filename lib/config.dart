@@ -67,6 +67,28 @@ const itemPhotoBytes = 400000; // the photo of a refused parcel
 const profilePhotoBytes = 100000; // a profile picture, also a Facebook or Google one made small
 const parcelEvidenceBytes = 400000; // a document or photo that a seller sends for a parcel (private, admin only)
 
+/// The seller ticks this before own stock goes on sale. It records the seller's promise. It does NOT prove
+/// ownership: no software can. The admin can remove any listing and suspend a seller (see README, Compliance).
+const ownStockDeclaration = 'This is my own stock, or stock I am allowed to sell. It is not a refused or returned COD parcel.';
+const ownStockNote = 'Refused or returned COD parcels are not own stock. They go in My parcels and need a courier document first.';
+
+/// The version of the Terms that the seller accepts with the declaration. It is stored with the parcel.
+/// Must equal private.own_stock_terms() in supabase/setup.sql. Change both when the Terms text changes.
+const ownStockTermsVersion = 'own-stock-v1';
+
+/// Reasons a buyer can give for a report, in three kinds (see RemovalKind in lib/data/models.dart).
+/// Custody: the parcel itself may be wrong, so a removal needs a new document and admin approval.
+const custodyReasons = ['Fake or wrong item', 'Photo does not match', 'Not allowed to be sold'];
+
+/// Seller conduct, for example asking for money first. Its own kind: it is not a custody problem.
+const conductReasons = ['Seller asked for money first'];
+
+/// An ordinary listing problem where custody is not in doubt. A removal returns the parcel to authorized.
+const listingReasons = ['Wrong price or description'];
+
+/// Every reason a buyer can choose, in the order they are shown. The same list as private.report_kind in SQL.
+const reportReasons = [...custodyReasons, ...conductReasons, ...listingReasons];
+
 /// The sample photos need this credit. It is shown at the bottom of the Help page. Remove it only together with the photos.
 const photoCredit = 'Sample product photos: Amazon Berkeley Objects dataset, credit Amazon.com, CC BY 4.0, '
     'creativecommons.org/licenses/by/4.0. Cropped and resized.';

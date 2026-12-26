@@ -349,9 +349,20 @@ begin
   update public.cities set open = is_open where id = city;
 end $$;
 
-create or replace function public.add_item(item_title text, item_category text, item_condition text, city uuid, price_before int, price_now int, item_photo text default '') returns void
+-- The Terms version the seller must confirm for own stock. Must equal ownStockTermsVersion in lib/config.dart.
+-- Defined before the revoke on the private schema (below), so nobody can call it directly.
+create or replace function private.own_stock_terms() returns text
+language sql immutable set search_path = '' as $$ select 'own-stock-v1'::text $$;
+
+-- The version before the declaration had 7 arguments. Drop it, so no old way in remains.
+drop function if exists public.add_item(text, text, text, uuid, int, int, text);
+-- The version before the Terms version had a boolean. Drop it, so no old way in remains.
+drop function if exists public.add_item(text, text, text, uuid, int, int, text, boolean);
+create or replace function public.add_item(item_title text, item_category text, item_condition text, city uuid, price_before int, price_now int, item_photo text default '', item_terms_version text default '') returns void
 language plpgsql security definer set search_path = '' as $$
-declare me public.members := private.need('seller');
+declare
+  me public.members := private.need('seller');
+  pid uuid;
 begin
   if me.check_state <> 'verified' then raise exception 'You can sell after the admin verifies your business.'; end if;
   if price_before is null or price_now is null or price_now < 1 or price_before > 1000000 then raise exception 'The price must be a number from 1 to 1,000,000.'; end if;
@@ -364,10 +375,22 @@ begin
     where o.bucket_id = 'photos' and o.name = item_photo
       and case when (o.metadata ->> 'size') ~ '^[0-9]{1,15}$' then (o.metadata ->> 'size')::bigint end <= 400000
   ) then raise exception 'The photo could not be used. Try another one.'; end if;
+  -- The seller confirms that this is their own stock (or stock they may sell). This records the promise;
+  -- it does not prove ownership. A refused or returned COD parcel never comes through here.
+  -- The seller must confirm the current Terms version. Any other or missing version is refused.
+  if coalesce(item_terms_version, '') <> private.own_stock_terms() then raise exception 'Please confirm that this is your own stock. Refused or returned parcels go in My parcels.'; end if;
   perform private.need_open_city(city);
-  insert into public.items (seller_id, city_id, title, category, condition, old_price, new_price, photo)
+  -- Every listing comes from a parcel. Ordinary stock is a parcel of its own (source inventory): no courier
+  -- evidence and no admin approval, and it is on sale at once.
+  insert into public.parcels (seller_id, source, title, city_id, declared_at, declared_terms)
+  values (me.id, 'inventory', private.clean(item_title, 'Item name', 3, 80), city, now(), item_terms_version)
+  returning id into pid;
+  insert into public.parcel_events (parcel_id, from_status, to_status, note, actor_id) values (pid, 'none', 'registered', 'Registered by the seller.', me.id);
+  perform private.parcel_go(pid, 'authorized', 'Own stock of the seller. No document needed.', me.id);
+  insert into public.items (seller_id, city_id, title, category, condition, old_price, new_price, photo, parcel_id)
   values (me.id, city, private.clean(item_title, 'Item name', 3, 80), private.clean(item_category, 'Type', 1, 40),
-    private.clean(item_condition, 'Condition', 1, 40), price_before, price_now, coalesce(item_photo, ''));
+    private.clean(item_condition, 'Condition', 1, 40), price_before, price_now, coalesce(item_photo, ''), pid);
+  perform private.parcel_go(pid, 'listed', 'Listed for sale.', me.id);
 end $$;
 
 -- An item is "back" when it was returned, or when its days on sale are over.
@@ -376,6 +399,15 @@ language plpgsql security definer set search_path = '' as $$
 declare me public.members := private.need('seller');
 begin
   if me.check_state <> 'verified' then raise exception 'You can sell after the admin verifies your business.'; end if;
+  -- Listings whose days are over go back first, so the parcel moves at once (same as the expiry in private.close_expired).
+  perform private.close_expired();
+  -- A returned COD parcel waits for a new document before it can be sold again.
+  if exists (select 1 from public.items i join public.parcels pa on pa.id = i.parcel_id
+    where i.id = item and i.seller_id = me.id and i.status = 'back' and pa.status = 'awaiting_evidence') then
+    raise exception 'This parcel needs a new document first. Send one from My parcels.';
+  end if;
+  -- An old listing made before the parcel rule has no parcel. It is not put on sale again: add the item again as own stock.
+  if exists (select 1 from public.items i where i.id = item and i.seller_id = me.id and i.parcel_id is null) then raise exception 'This old listing has no parcel. Add the item again as your own stock.'; end if;
   -- Same rule as Store.sellAgain and Item.canSellAgainAt in lib/data: own item, open city, and back or past its days on sale.
   update public.items i set status = 'live', live_at = now()
   where i.id = item and i.seller_id = me.id
@@ -395,6 +427,7 @@ begin
   select * into i from public.items where id = item for update;
   if i.id is null or i.status <> 'live' or i.live_at <= now() - private.hold_time() or not private.can_sell(i.seller_id)
     or not exists (select 1 from public.cities where id = i.city_id and open)
+    or (i.parcel_id is not null and not exists (select 1 from public.parcels pa where pa.id = i.parcel_id and pa.status = 'listed'))
   then raise exception 'Sorry, this item is no longer on sale.'; end if;
   insert into public.orders (item_id, seller_id, buyer_id, buyer_name, phone, address, price, fee)
   values (i.id, i.seller_id, me.id, me.name, delivery_phone, private.clean(delivery_address, 'Address', 8, 200),
@@ -435,6 +468,8 @@ declare
   me public.members := private.need('buyer');
   t text;
 begin
+  -- Only the reasons in the fixed list are accepted (reportReasons in lib/config.dart).
+  if private.report_kind(why) is null then raise exception 'Choose a reason from the list.'; end if;
   insert into public.reports (item_id, member_id, reason) values (item, me.id, private.clean(why, 'Reason', 3, 300));
   select i.title into t from public.items i where i.id = item;
   perform private.notify_admins('New report on "' || t || '".');
@@ -515,15 +550,55 @@ begin
   update public.notices set is_read = true where member_id = me and not is_read;
 end $$;
 
--- Closes every open report on the same item.
-create or replace function public.close_report(report uuid, remove_item boolean) returns void
+-- The kind of a report reason. 'custody' = the parcel itself may be wrong (needs new evidence after a removal),
+-- 'conduct' = the seller's behaviour, 'listing' = an ordinary listing problem. Any other text is not a reason (null).
+-- The same list is reportReasons in lib/config.dart (a test checks it).
+create or replace function private.report_kind(reason text) returns text
+language sql immutable set search_path = '' as $$
+  select case reason
+    when 'Fake or wrong item' then 'custody'
+    when 'Photo does not match' then 'custody'
+    when 'Not allowed to be sold' then 'custody'
+    when 'Seller asked for money first' then 'conduct'
+    when 'Wrong price or description' then 'listing'
+    else null end
+$$;
+
+-- The kind of an admin removal, from the open reports of the item. Any custody (or unknown) reason makes it custody.
+-- Conduct beats listing. With no open report at all, it is custody (the safer choice).
+create or replace function private.removal_kind(item uuid) returns text
+language sql stable set search_path = '' as $$
+  select case
+    when exists (select 1 from public.reports r where r.item_id = item and not r.done and coalesce(private.report_kind(r.reason), 'custody') = 'custody') then 'custody'
+    when exists (select 1 from public.reports r where r.item_id = item and not r.done and private.report_kind(r.reason) = 'conduct') then 'conduct'
+    when exists (select 1 from public.reports r where r.item_id = item and not r.done and private.report_kind(r.reason) = 'listing') then 'listing'
+    else 'custody' end
+$$;
+
+-- Closes every open report on the same item. Removing needs a reason for the seller (3 to 200 letters).
+-- The kind is worked out before the reports are closed, and the item changes in one update with its kind and reason.
+drop function if exists public.close_report(uuid, boolean);
+create or replace function public.close_report(report uuid, remove_item boolean, seller_reason text default '') returns void
 language plpgsql security definer set search_path = '' as $$
-declare target uuid;
+declare
+  target uuid;
+  kind text;
+  why text := trim(coalesce(seller_reason, ''));
 begin
   perform private.need('admin');
-  select item_id into target from public.reports where id = report;
+  select r.item_id into target from public.reports r where r.id = report;
+  if target is null then raise exception 'This report is not here any more.'; end if;
+  if remove_item then
+    if char_length(why) < 3 or char_length(why) > 200 then raise exception 'Write a short reason for the seller, 3 to 200 letters.'; end if;
+    kind := private.removal_kind(target);
+  end if;
   update public.reports set done = true where item_id = target and not done;
-  if remove_item then update public.items set status = 'removed' where id = target and status in ('live', 'back'); end if;
+  -- The kind and the reason go into item_removals first, because the listing trigger reads them when the status changes.
+  -- A listing that is already sold or removed is not changed (no row is written for it).
+  if remove_item and exists (select 1 from public.items i where i.id = target and i.status in ('live', 'back')) then
+    insert into public.item_removals (item_id, kind, reason, actor_id) values (target, kind, why, (select private.my_id()));
+    update public.items set status = 'removed' where id = target;
+  end if;
 end $$;
 
 -- Nobody can call a function unless it is written here.
@@ -531,18 +606,18 @@ revoke execute on all functions in schema private from public, anon, authenticat
 revoke execute on function
   public.sellers(), public.over(public.items), public.fees_earned(), public.join_app(text, text, uuid, jsonb), public.add_member(text, text, text, uuid, jsonb),
   public.check_seller(uuid, boolean), public.send_shop_again(jsonb), public.set_member_active(uuid, boolean),
-  public.add_city(text, text), public.set_city_open(uuid, boolean), public.add_item(text, text, text, uuid, int, int, text),
+  public.add_city(text, text), public.set_city_open(uuid, boolean), public.add_item(text, text, text, uuid, int, int, text, text),
   public.sell_again(uuid), public.place_order(uuid, text, text), public.move_order(uuid, text),
-  public.report_item(uuid, text), public.close_report(uuid, boolean),
+  public.report_item(uuid, text), public.close_report(uuid, boolean, text),
   public.update_my_profile(text, text, text, uuid), public.update_my_shop(jsonb), public.set_my_photo(text),
   public.set_notifications(boolean), public.sync_my_email(), public.mark_notices_read()
 from public, anon;
 grant execute on function
   public.fees_earned(), public.join_app(text, text, uuid, jsonb), public.add_member(text, text, text, uuid, jsonb),
   public.check_seller(uuid, boolean), public.send_shop_again(jsonb), public.set_member_active(uuid, boolean),
-  public.add_city(text, text), public.set_city_open(uuid, boolean), public.add_item(text, text, text, uuid, int, int, text),
+  public.add_city(text, text), public.set_city_open(uuid, boolean), public.add_item(text, text, text, uuid, int, int, text, text),
   public.sell_again(uuid), public.place_order(uuid, text, text), public.move_order(uuid, text),
-  public.report_item(uuid, text), public.close_report(uuid, boolean),
+  public.report_item(uuid, text), public.close_report(uuid, boolean, text),
   public.update_my_profile(text, text, text, uuid), public.update_my_shop(jsonb), public.set_my_photo(text),
   public.set_notifications(boolean), public.sync_my_email(), public.mark_notices_read()
 to authenticated;
@@ -587,9 +662,15 @@ create table if not exists public.parcels (
   status text not null default 'registered' check (status in ('registered', 'awaiting_evidence', 'under_review', 'authorized', 'rejected', 'listed', 'sold', 'returned_to_seller')),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
+  declared_at timestamptz, -- when the seller confirmed that ordinary stock is their own. Empty for a COD parcel
+  declared_terms text, -- the Terms version the seller accepted with that confirmation (private.own_stock_terms)
   constraint parcels_id_seller unique (id, seller_id),
-  check (source <> 'cod_return' or (char_length(courier) >= 2 and char_length(tracking_ref) >= 3))
+  check (source <> 'cod_return' or (char_length(courier) >= 2 and char_length(tracking_ref) >= 3)),
+  constraint parcels_own_stock_declared check (source <> 'inventory' or (declared_at is not null and declared_terms is not null))
 );
+-- A project that ran an earlier version of this part has no declared_at or declared_terms column yet, and no constraint.
+alter table public.parcels add column if not exists declared_at timestamptz;
+alter table public.parcels add column if not exists declared_terms text;
 create index if not exists parcels_seller on public.parcels (seller_id);
 
 -- Status history. Append-only: a trigger below refuses any update or delete.
@@ -609,7 +690,7 @@ create table if not exists public.parcel_evidence (
   id uuid primary key default gen_random_uuid(),
   parcel_id uuid not null references public.parcels (id),
   uploader_id uuid not null references public.members (id),
-  kind text not null check (kind in ('courier_document', 'parcel_photo')),
+  kind text not null check (kind in ('courier_release', 'parcel_photo')), -- a refusal or failed delivery notice is not a kind: it never allows resale alone
   file text not null check (char_length(file) <= 600000), -- the place in the private Storage bucket, or a small picture in the demo
   review_status text not null default 'pending' check (review_status in ('pending', 'approved', 'rejected')),
   reviewer_id uuid references public.members (id),
@@ -620,6 +701,37 @@ create table if not exists public.parcel_evidence (
   check (reviewer_id is null or reviewer_id <> uploader_id)
 );
 create index if not exists parcel_evidence_parcel on public.parcel_evidence (parcel_id);
+-- Stops before any change if an old project has rows that the new rules would refuse. Nothing is deleted.
+do $$
+begin
+  if exists (select 1 from public.parcel_evidence where kind not in ('courier_release', 'parcel_photo')) then
+    raise exception 'Old document kinds were found in parcel_evidence. Nothing was deleted. Fix those rows, then run this file again.';
+  end if;
+  if exists (select 1 from public.parcels where source = 'inventory' and declared_at is null) then
+    raise exception 'Own-stock parcels without a declaration were found. Nothing was deleted. Fix those rows, then run this file again.';
+  end if;
+  -- Rows declared before the Terms version was stored cannot be matched to a version. They are not changed here.
+  if exists (select 1 from public.parcels where source = 'inventory' and declared_terms is null) then
+    raise exception 'Own-stock parcels without a Terms version were found. Nothing was deleted. Fix those rows, then run this file again.';
+  end if;
+end $$;
+-- The same own-stock check for a project whose parcels table existed before (the pre-check above has passed).
+alter table public.parcels drop constraint if exists parcels_own_stock_declared;
+alter table public.parcels add constraint parcels_own_stock_declared check (source <> 'inventory' or (declared_at is not null and declared_terms is not null));
+
+-- Why the admin removed a listing: the kind (decides where the parcel goes, see follow_listing) and the reason for the seller.
+-- The reason is private. Items are readable by buyers who ordered them, so the reason is NOT a column of items.
+-- Only the seller of the item and the admin read this table. Written only by close_report.
+create table if not exists public.item_removals (
+  item_id uuid primary key references public.items (id),
+  kind text not null check (kind in ('custody', 'conduct', 'listing')),
+  reason text not null check (char_length(reason) between 3 and 200),
+  actor_id uuid references public.members (id),
+  created_at timestamptz not null default now()
+);
+-- A project that ran an earlier version has the old kinds. Replace the check so only these two kinds are allowed.
+alter table public.parcel_evidence drop constraint if exists parcel_evidence_kind_check;
+alter table public.parcel_evidence add constraint parcel_evidence_kind_check check (kind in ('courier_release', 'parcel_photo'));
 
 -- A listing points at its parcel. The listing's seller must be the parcel's seller (composite key).
 alter table public.items add column if not exists parcel_id uuid;
@@ -632,6 +744,18 @@ end $$;
 -- One listing per parcel. A removed listing does not count, so the parcel can be listed again.
 create unique index if not exists items_one_listing_per_parcel on public.items (parcel_id) where parcel_id is not null and status <> 'removed';
 
+-- Every new listing must come from a parcel. This only checks new rows (inserts). Older listings keep their state, and nothing is changed or deleted.
+create or replace function private.items_need_parcel() returns trigger
+language plpgsql set search_path = '' as $$
+begin
+  if new.parcel_id is null then raise exception 'A listing must come from a registered parcel.'; end if;
+  return new;
+end $$;
+
+drop trigger if exists items_need_parcel on public.items;
+create trigger items_need_parcel before insert on public.items for each row execute function private.items_need_parcel();
+revoke execute on function private.items_need_parcel() from public, anon, authenticated;
+
 -- 7b. Helpers
 -- True when the person who is logged in may read this parcel: its seller, or the admin.
 create or replace function private.may_see_parcel(p uuid) returns boolean
@@ -642,9 +766,9 @@ $$;
 -- The one place where a parcel changes status. Only the allowed moves are written. Each move adds one history event.
 create or replace function private.parcel_go(p uuid, target text, why text, actor uuid) returns void
 language plpgsql security definer set search_path = '' as $$
-declare cur text;
+declare cur text; src text;
 begin
-  select pa.status into cur from public.parcels pa where pa.id = p for update;
+  select pa.status, pa.source into cur, src from public.parcels pa where pa.id = p for update;
   if cur is null then raise exception 'This parcel is not here any more.'; end if;
   if not exists (
     select 1 from (values
@@ -653,12 +777,18 @@ begin
       ('under_review', 'authorized'), ('under_review', 'rejected'),
       ('rejected', 'under_review'),
       ('authorized', 'listed'),
-      ('listed', 'sold'), ('listed', 'authorized'),
+      ('listed', 'sold'), ('listed', 'authorized'), ('listed', 'rejected'),
+      ('authorized', 'rejected'),
       ('sold', 'listed'), ('sold', 'returned_to_seller'),
-      ('returned_to_seller', 'listed'), ('returned_to_seller', 'authorized')
+      ('returned_to_seller', 'awaiting_evidence'), ('returned_to_seller', 'authorized')
     ) as t (from_status, to_status)
     where t.from_status = cur and t.to_status = target
   ) then raise exception 'This parcel cannot go from % to %.', cur, target; end if;
+  -- Only a COD parcel waits for a document. Only ordinary stock goes on sale without one.
+  if target = 'awaiting_evidence' and src <> 'cod_return' then raise exception 'Only a COD parcel waits for a document.'; end if;
+  if target = 'authorized' and (cur = 'registered' or cur = 'returned_to_seller') and src <> 'inventory' then
+    raise exception 'A COD parcel needs an approved document before it can be sold.';
+  end if;
   -- A parcel can be authorized after a review only if an admin approved a document for it.
   if cur = 'under_review' and target = 'authorized' and not exists (
     select 1 from public.parcel_evidence e where e.parcel_id = p and e.review_status = 'approved'
@@ -679,24 +809,82 @@ drop trigger if exists listing_parcel_fixed on public.items;
 create trigger listing_parcel_fixed before update on public.items for each row execute function private.listing_parcel_fixed();
 
 -- When a listing's status moves, its parcel moves the same way. The same moves are in Store (Dart).
+-- The only moves of a listing that has a parcel. Any other move is refused. The same moves are in Store (Dart).
+--   live -> sold      order placed                 parcel: listed -> sold
+--   sold -> live      order cancelled              parcel: sold -> listed
+--   sold -> back      order returned               parcel: sold -> returned_to_seller, then awaiting_evidence (COD) or authorized (own stock)
+--   live -> back      days on sale over            parcel: listed -> authorized (the seller may list it again, no new document)
+--   back -> live      put on sale again            parcel: authorized -> listed
+--   live -> removed   admin, ordinary reason       parcel: listed -> authorized (no new document)
+--   live -> removed   admin, custody reason        parcel: listed -> rejected (new document and admin approval)
+--   back -> removed   admin, custody reason        parcel: authorized -> rejected; otherwise the parcel does not move
+--   back -> removed   old listing closed by relist the parcel does not move (it is listed again later)
+-- A removal by the admin has a kind (item_removals.kind, written by close_report). Only a custody removal can reject a parcel.
+-- Rows that are removed without a kind are not custody, so nothing moves for them. The admin's reason goes into the note.
 create or replace function private.follow_listing() returns trigger
 language plpgsql security definer set search_path = '' as $$
-declare target text; why text;
+declare src text; rk text; rr text;
 begin
   if new.parcel_id is null or old.status = new.status then return new; end if;
-  if old.status = 'live' and new.status = 'sold' then target := 'sold'; why := 'Order placed.';
-  elsif old.status = 'sold' and new.status = 'live' then target := 'listed'; why := 'Order cancelled. Back on sale.';
-  elsif old.status = 'sold' and new.status = 'back' then target := 'returned_to_seller'; why := 'Order returned to the seller.';
-  elsif old.status = 'back' and new.status = 'live' and (select pa.status from public.parcels pa where pa.id = new.parcel_id) = 'returned_to_seller' then target := 'listed'; why := 'Listed again.';
-  elsif new.status = 'removed' then target := 'authorized'; why := 'Listing removed by the admin.';
-  else return new;
+  select pa.source into src from public.parcels pa where pa.id = new.parcel_id;
+  if old.status = 'live' and new.status = 'sold' then
+    perform private.parcel_go(new.parcel_id, 'sold', 'Order placed.', null);
+  elsif old.status = 'sold' and new.status = 'live' then
+    perform private.parcel_go(new.parcel_id, 'listed', 'Order cancelled. Back on sale.', null);
+  elsif old.status = 'sold' and new.status = 'back' then
+    perform private.parcel_go(new.parcel_id, 'returned_to_seller', 'Order returned to the seller.', null);
+    if src = 'cod_return' then
+      perform private.parcel_go(new.parcel_id, 'awaiting_evidence', 'Returned. A new courier release or photo is needed before it can be sold again.', null);
+    else
+      perform private.parcel_go(new.parcel_id, 'authorized', 'Own stock back with the seller. No document needed.', null);
+    end if;
+  elsif old.status = 'back' and new.status = 'live' then
+    perform private.parcel_go(new.parcel_id, 'listed', 'Listed again.', null);
+  elsif old.status = 'live' and new.status = 'back' then
+    perform private.parcel_go(new.parcel_id, 'authorized', 'The days on sale are over. Back with the seller.', null);
+  elsif old.status = 'live' and new.status = 'removed' then
+    -- The kind and reason were written to item_removals by close_report, in the same transaction, before this update.
+    select r.kind, r.reason into rk, rr from public.item_removals r where r.item_id = new.id;
+    -- Any removal that is not an ordinary listing or conduct problem is treated as custody (the safer choice).
+    if rk is distinct from 'listing' and rk is distinct from 'conduct' then
+      perform private.parcel_go(new.parcel_id, 'rejected', 'Removed by the admin for a custody concern. Reason: ' || rr, null);
+    else
+      perform private.parcel_go(new.parcel_id, 'authorized', 'Removed by the admin. Reason: ' || rr, null);
+    end if;
+  elsif old.status = 'back' and new.status = 'removed' then
+    -- Only an admin custody removal moves the parcel, and only when it is authorized (a COD parcel waiting for a document is already blocked).
+    -- An old listing closed when the seller lists the parcel again has no removal row, so it moves nothing.
+    select r.kind, r.reason into rk, rr from public.item_removals r where r.item_id = new.id;
+    if rk = 'custody' and (select pa.status from public.parcels pa where pa.id = new.parcel_id) = 'authorized' then
+      perform private.parcel_go(new.parcel_id, 'rejected', 'Removed by the admin for a custody concern. Reason: ' || rr, null);
+    end if;
+  else
+    raise exception 'This listing cannot go from % to %.', old.status, new.status;
   end if;
-  perform private.parcel_go(new.parcel_id, target, why, null);
   return new;
 end $$;
 
 drop trigger if exists follow_listing on public.items;
 create trigger follow_listing after update of status on public.items for each row execute function private.follow_listing();
+
+-- Listings whose days on sale are over go back to the seller. Runs at the start of each write that needs it,
+-- and the app calls close_expired_items() each time it loads. Only listings with a parcel are changed here;
+-- old listings without a parcel keep their status (they are shown as back, and nothing else changes).
+create or replace function private.close_expired() returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  update public.items set status = 'back'
+  where status = 'live' and parcel_id is not null and live_at <= now() - private.hold_time();
+end $$;
+
+create or replace function public.close_expired_items() returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  perform private.close_expired();
+end $$;
+
+revoke execute on function private.follow_listing(), private.listing_parcel_fixed(), private.close_expired()
+  from public, anon, authenticated;
 
 -- The history cannot be changed. A correction is a new event.
 create or replace function private.history_frozen() returns trigger
@@ -707,6 +895,7 @@ end $$;
 
 drop trigger if exists parcel_events_frozen on public.parcel_events;
 create trigger parcel_events_frozen before update or delete on public.parcel_events for each row execute function private.history_frozen();
+revoke execute on function private.history_frozen() from public, anon, authenticated;
 
 -- 7c. Who can read what
 alter table public.parcels enable row level security;
@@ -725,9 +914,18 @@ drop policy if exists "own evidence, or admin" on public.parcel_evidence;
 create policy "own evidence, or admin" on public.parcel_evidence for select to authenticated
   using (uploader_id = (select private.my_id()) or (select private.is_admin()));
 
+-- The reason for a removal: only the seller of the item and the admin. Buyers, even those who ordered it, cannot read it.
+alter table public.item_removals enable row level security;
+drop policy if exists "removal reason, for the seller or admin only" on public.item_removals;
+create policy "removal reason, for the seller or admin only" on public.item_removals for select to authenticated
+  using (
+    (select private.is_admin())
+    or exists (select 1 from public.items i where i.id = item_removals.item_id and i.seller_id = (select private.my_id()))
+  );
+
 -- Nobody writes these tables directly. Buyers and the public have no access at all.
-revoke all on public.parcels, public.parcel_events, public.parcel_evidence from public, anon, authenticated;
-grant select on public.parcels, public.parcel_events, public.parcel_evidence to authenticated;
+revoke all on public.parcels, public.parcel_events, public.parcel_evidence, public.item_removals from public, anon, authenticated;
+grant select on public.parcels, public.parcel_events, public.parcel_evidence, public.item_removals to authenticated;
 revoke execute on function private.parcel_go(uuid, text, text, uuid) from public, anon, authenticated;
 revoke execute on function private.may_see_parcel(uuid) from public, anon;
 grant execute on function private.may_see_parcel(uuid) to authenticated;
@@ -748,7 +946,11 @@ create policy "evidence read by its sender or admin" on storage.objects for sele
 -- 7e. Functions: each checks who calls it and the state of the parcel
 
 -- Step 1: the seller registers a parcel. A COD parcel then waits for a document. The seller's own stock is ready at once.
-create or replace function public.register_parcel(parcel_source text, parcel_courier text, parcel_tracking text, parcel_title text, parcel_city uuid) returns void
+-- The version before the declaration had 5 arguments. Drop it, so no old way in remains.
+drop function if exists public.register_parcel(text, text, text, text, uuid);
+-- The version before the Terms version had a boolean. Drop it, so no old way in remains.
+drop function if exists public.register_parcel(text, text, text, text, uuid, boolean);
+create or replace function public.register_parcel(parcel_source text, parcel_courier text, parcel_tracking text, parcel_title text, parcel_city uuid, parcel_terms_version text default '') returns void
 language plpgsql security definer set search_path = '' as $$
 declare
   me public.members := private.need('seller');
@@ -757,16 +959,20 @@ declare
 begin
   if me.check_state <> 'verified' then raise exception 'You can sell after the admin verifies your business.'; end if;
   if src not in ('cod_return', 'inventory') then raise exception 'Choose where the parcel comes from.'; end if;
+  -- Own stock needs the seller's confirmation (the same as add_item). A COD parcel never goes this way without a document.
+  if src = 'inventory' and coalesce(parcel_terms_version, '') <> private.own_stock_terms() then raise exception 'Please confirm that this is your own stock. Refused or returned parcels need a courier document.'; end if;
   perform private.need_open_city(parcel_city);
-  insert into public.parcels (seller_id, source, title, courier, tracking_ref, city_id)
+  insert into public.parcels (seller_id, source, title, courier, tracking_ref, city_id, declared_at, declared_terms)
   values (me.id, src, private.clean(parcel_title, 'Parcel name', 3, 80),
     case when src = 'cod_return' then private.clean(parcel_courier, 'Courier name', 2, 60) else '' end,
     case when src = 'cod_return' then private.clean(parcel_tracking, 'Tracking number', 3, 60) else '' end,
-    parcel_city)
+    parcel_city,
+    case when src = 'inventory' then now() end,
+    case when src = 'inventory' then parcel_terms_version end)
   returning id into pid;
   insert into public.parcel_events (parcel_id, from_status, to_status, note, actor_id) values (pid, 'none', 'registered', 'Registered by the seller.', me.id);
   if src = 'cod_return' then
-    perform private.parcel_go(pid, 'awaiting_evidence', 'Waiting for a courier document or a photo.', me.id);
+    perform private.parcel_go(pid, 'awaiting_evidence', 'Waiting for a courier release or a photo.', me.id);
   else
     perform private.parcel_go(pid, 'authorized', 'Own stock of the seller. No document needed.', me.id);
   end if;
@@ -778,14 +984,23 @@ language plpgsql security definer set search_path = '' as $$
 declare
   me public.members := private.need('seller');
   p public.parcels;
+  c text;
+  t text;
 begin
   select * into p from public.parcels pa where pa.id = parcel and pa.seller_id = me.id for update;
   if p.id is null then raise exception 'This parcel is not yours.'; end if;
   if p.status in ('listed', 'sold', 'returned_to_seller') then raise exception 'This parcel is on sale or sold. Its details cannot change now.'; end if;
+  c := case when p.source = 'cod_return' then private.clean(parcel_courier, 'Courier name', 2, 60) else '' end;
+  t := case when p.source = 'cod_return' then private.clean(parcel_tracking, 'Tracking number', 3, 60) else '' end;
+  -- Once a document is sent, the courier and the tracking number are what the admin checks. They cannot change then.
+  -- (A rejected parcel may change them before it takes a new document.)
+  if p.status not in ('registered', 'awaiting_evidence', 'rejected') and (c <> p.courier or t <> p.tracking_ref) then
+    raise exception 'The courier and tracking number were checked with the document. They cannot change now.';
+  end if;
   update public.parcels pa set
     title = private.clean(parcel_title, 'Parcel name', 3, 80),
-    courier = case when p.source = 'cod_return' then private.clean(parcel_courier, 'Courier name', 2, 60) else '' end,
-    tracking_ref = case when p.source = 'cod_return' then private.clean(parcel_tracking, 'Tracking number', 3, 60) else '' end,
+    courier = c,
+    tracking_ref = t,
     updated_at = now()
   where pa.id = p.id;
 end $$;
@@ -801,7 +1016,7 @@ begin
   select * into p from public.parcels pa where pa.id = parcel and pa.seller_id = me.id for update;
   if p.id is null then raise exception 'This parcel is not yours.'; end if;
   if p.status not in ('awaiting_evidence', 'rejected') then raise exception 'No document is needed for this parcel now.'; end if;
-  if evidence_kind not in ('courier_document', 'parcel_photo') then raise exception 'Choose what the document shows.'; end if;
+  if evidence_kind not in ('courier_release', 'parcel_photo') then raise exception 'Choose what the document shows.'; end if;
   -- The file must be in this seller's own folder, and at most 400,000 bytes (parcelEvidenceBytes in lib/config.dart).
   if coalesce(evidence_file, '') = '' or evidence_file !~ ('^' || auth.uid()::text || '/[A-Za-z0-9._-]+$') then raise exception 'The document could not be used. Try another one.'; end if;
   if not exists (
@@ -809,6 +1024,8 @@ begin
     where o.bucket_id = 'parcel-evidence' and o.name = evidence_file
       and case when (o.metadata ->> 'size') ~ '^[0-9]{1,15}$' then (o.metadata ->> 'size')::bigint end <= 400000
   ) then raise exception 'The document could not be used. Try another one.'; end if;
+  -- A picture can be used for one parcel only, so an approved document cannot be sent again for another parcel.
+  if exists (select 1 from public.parcel_evidence pe where pe.file = evidence_file) then raise exception 'This picture was already sent. Choose a new one.'; end if;
   insert into public.parcel_evidence (parcel_id, uploader_id, kind, file) values (p.id, me.id, evidence_kind, evidence_file);
   perform private.parcel_go(p.id, 'under_review', 'The seller sent a document.', me.id);
 end $$;
@@ -826,6 +1043,7 @@ begin
   if e.review_status <> 'pending' then raise exception 'This document was already checked.'; end if;
   if e.uploader_id = me.id then raise exception 'Your account cannot do this.'; end if;
   if char_length(note) > 300 then raise exception 'The note is too long.'; end if;
+  if not approve and char_length(trim(note)) < 3 then raise exception 'Write a short reason for the seller, 3 letters or more.'; end if;
   if approve then
     update public.parcel_evidence pe set review_status = 'approved', reviewer_id = me.id, review_note = note, reviewed_at = now() where pe.id = e.id;
     perform private.parcel_go(e.parcel_id, 'authorized', 'The admin approved a document.', me.id);
@@ -843,6 +1061,8 @@ declare
   p public.parcels;
 begin
   if me.check_state <> 'verified' then raise exception 'You can sell after the admin verifies your business.'; end if;
+  -- Listings whose days are over go back first. If this parcel was one of them, it is authorized now.
+  perform private.close_expired();
   select * into p from public.parcels pa where pa.id = parcel and pa.seller_id = me.id for update;
   if p.id is null then raise exception 'This parcel is not yours.'; end if;
   if p.status <> 'authorized' then raise exception 'This parcel cannot be listed yet. Its document must be approved first.'; end if;
@@ -855,6 +1075,9 @@ begin
       and case when (o.metadata ->> 'size') ~ '^[0-9]{1,15}$' then (o.metadata ->> 'size')::bigint end <= 400000
   ) then raise exception 'The photo could not be used. Try another one.'; end if;
   perform private.need_open_city(p.city_id);
+  if exists (select 1 from public.items i where i.parcel_id = p.id and i.status in ('live', 'sold')) then raise exception 'This parcel is already on sale.'; end if;
+  -- An old listing of this parcel that ran out (back) is closed, so the parcel has one listing at a time.
+  update public.items set status = 'removed' where parcel_id = p.id and status = 'back';
   begin
     insert into public.items (seller_id, city_id, title, category, condition, old_price, new_price, photo, parcel_id)
     values (me.id, p.city_id, p.title, private.clean(item_category, 'Type', 1, 40), private.clean(item_condition, 'Condition', 1, 40),
@@ -866,11 +1089,13 @@ begin
 end $$;
 
 -- Only the seller of the parcel and the admin read the history and the documents of a parcel.
-revoke execute on function public.register_parcel(text, text, text, text, uuid), public.update_parcel_details(uuid, text, text, text),
-  public.add_parcel_evidence(uuid, text, text), public.review_parcel_evidence(uuid, boolean, text), public.add_parcel_listing(uuid, text, text, int, int, text)
+revoke execute on function public.register_parcel(text, text, text, text, uuid, text), public.update_parcel_details(uuid, text, text, text),
+  public.add_parcel_evidence(uuid, text, text), public.review_parcel_evidence(uuid, boolean, text), public.add_parcel_listing(uuid, text, text, int, int, text),
+  public.close_expired_items()
 from public, anon;
-grant execute on function public.register_parcel(text, text, text, text, uuid), public.update_parcel_details(uuid, text, text, text),
-  public.add_parcel_evidence(uuid, text, text), public.review_parcel_evidence(uuid, boolean, text), public.add_parcel_listing(uuid, text, text, int, int, text)
+grant execute on function public.register_parcel(text, text, text, text, uuid, text), public.update_parcel_details(uuid, text, text, text),
+  public.add_parcel_evidence(uuid, text, text), public.review_parcel_evidence(uuid, boolean, text), public.add_parcel_listing(uuid, text, text, int, int, text),
+  public.close_expired_items()
 to authenticated;
 
 notify pgrst, 'reload schema';

@@ -14,7 +14,7 @@ class HelpPage extends StatelessWidget {
         body: PageList(width: 620, children: [
           _question(context, 'Buying', 'Open Shop, tap a parcel and press Order. You pay cash when it comes to your door.'),
           _question(context, 'Following an order', 'Open Orders to see each step. You can cancel only before the parcel is sent.'),
-          _question(context, 'Selling', 'Verified sellers add a refused parcel in Sell. It is on sale for $holdDays days. Our fee is $feePercent% of each delivered order.'),
+          _question(context, 'Selling', 'A refused parcel is sold from My parcels, after the admin checks a courier document. Your own stock can go on sale at once, after you tick that it is your own stock. A refused or returned parcel is never own stock. Each item is on sale for $holdDays days. Our fee is $feePercent% of each delivered order.'),
           _question(context, 'Your details', 'Open Account, then My profile. You can change your name, number, address and picture there.'),
           _question(context, 'Forgot password', 'On the login page, tap Forgot password. We send a code to your email. Type the code, then choose a new password.'),
           _question(context, 'Report a problem', 'Open the parcel and tap Report a problem. Choose the reason and send it. The admin checks every report.'),

@@ -414,3 +414,28 @@ class Pills extends StatelessWidget {
         const SizedBox(height: 18),
       ]);
 }
+
+/// A tick box with a sentence. The seller's own-stock declaration uses it. Ticking it is a promise, not proof.
+class Agree extends StatelessWidget {
+  const Agree({super.key, required this.value, required this.onChanged, required this.text});
+  final bool value;
+  final ValueChanged<bool> onChanged;
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+        checked: value,
+        child: InkWell(
+          onTap: () => onChanged(!value),
+          borderRadius: BorderRadius.circular(14),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Checkbox(value: value, onChanged: (v) => onChanged(v ?? false)),
+              const SizedBox(width: 6),
+              Expanded(child: Padding(padding: const EdgeInsets.only(top: 12, bottom: 8), child: Text(text, style: context.text.bodyMedium))),
+            ]),
+          ),
+        ),
+      );
+}

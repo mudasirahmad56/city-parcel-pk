@@ -21,6 +21,18 @@ String shortDate(int ms) {
   return '${d.day}/${d.month}/${d.year}';
 }
 
+/// One line for the seller: what happens next with this parcel. The rules themselves are in Store.
+String nextStepText(Parcel p) => switch (p.status) {
+      ParcelState.registered => 'The parcel is saved.',
+      ParcelState.awaitingEvidence => 'Next: send a courier release, a redirection letter, or a photo of the parcel with its label.',
+      ParcelState.underReview => 'Next: the admin checks your document. You can not list the parcel until it is approved.',
+      ParcelState.rejected => 'Next: send another document. The admin wrote why below.',
+      ParcelState.authorized => 'Approved. Next: list it for sale.',
+      ParcelState.listed => 'On sale now. It goes back to you if it is not sold in $holdDays days.',
+      ParcelState.sold => 'Sold. Waiting for the order to be delivered.',
+      ParcelState.returnedToSeller => 'Back with you. You can list it again.',
+    };
+
 /// The seller's parcels. The admin sees the parcels that wait for a decision.
 class ParcelsPage extends StatelessWidget {
   const ParcelsPage(this.store, {super.key});
@@ -45,14 +57,14 @@ class ParcelsPage extends StatelessWidget {
             Text(admin ? 'Parcels to check' : 'My parcels', style: context.text.displaySmall),
             const SizedBox(height: 8),
             Text(
-              admin ? 'Look at the documents. Approve only when the courier proof is clear.' : 'A refused parcel can be sold only after its courier document is checked.',
+              admin ? 'Approve only if the document shows the seller has the parcel, or the courier released it. A refusal notice alone is not enough.' : 'A refused parcel can be sold only after the admin approves its courier proof.',
               style: context.text.bodyLarge?.copyWith(color: quiet),
             ),
             const SizedBox(height: 18),
             if (list.isEmpty)
               Empty(
                 admin ? 'Nothing to check' : 'No parcels yet',
-                admin ? 'Parcels with new documents come here.' : 'Add a refused parcel to sell it in your city.',
+                admin ? 'Parcels with new documents come here.' : 'Add a refused parcel, or your own stock, to sell it in your city.',
                 icon: Icons.inventory_2_outlined,
               ),
             for (final p in list) _ParcelRow(store, p),
@@ -108,6 +120,7 @@ class RegisterParcelPage extends StatefulWidget {
 class _RegisterParcelPageState extends State<RegisterParcelPage> with Busy {
   final title = TextEditingController(), courier = TextEditingController(), tracking = TextEditingController();
   ParcelSource source = ParcelSource.codReturn;
+  bool declared = false; // own stock only: the seller confirms it is their own (see ownStockDeclaration)
   late String? cityId = widget.store.openCities.where((c) => c.id == widget.store.me!.cityId).firstOrNull?.id;
 
   @override
@@ -120,7 +133,7 @@ class _RegisterParcelPageState extends State<RegisterParcelPage> with Busy {
 
   Future<void> _save() => run(() async {
         await widget.store.registerParcel(
-          source: source, title: title.text, courier: courier.text, trackingRef: tracking.text, cityId: cityId ?? '',
+          source: source, title: title.text, courier: courier.text, trackingRef: tracking.text, cityId: cityId ?? '', declared: declared,
         );
         if (!mounted) return;
         say(context, source == ParcelSource.codReturn ? 'Parcel saved. Now send a courier document.' : 'Parcel saved. You can list it now.');
@@ -136,10 +149,15 @@ class _RegisterParcelPageState extends State<RegisterParcelPage> with Busy {
           if (source == ParcelSource.codReturn) ...[
             Field('Courier company', courier),
             Field('Tracking number', tracking),
-            Text('A courier document or photo is needed before you can sell it. Only the admin sees it.', style: context.text.bodyMedium?.copyWith(color: quiet)),
+            Text('A courier release or a photo of the parcel is needed before you can sell it. Only the admin sees it.', style: context.text.bodyMedium?.copyWith(color: quiet)),
             const SizedBox(height: 14),
-          ] else
+          ] else ...[
             Text('Your own stock is ready at once. No courier document is needed.', style: context.text.bodyMedium?.copyWith(color: quiet)),
+            const SizedBox(height: 8),
+            Text(ownStockNote, style: context.text.bodySmall?.copyWith(color: quiet)),
+            Agree(value: declared, onChanged: (v) => setState(() => declared = v), text: ownStockDeclaration),
+            const SizedBox(height: 8),
+          ],
           Choice('City where the parcel is now', cityId, [for (final c in widget.store.openCities) c.id], (id) => widget.store.city(id).name, (v) => setState(() => cityId = v)),
         ],
       );
@@ -224,6 +242,8 @@ class _ParcelDetailPageState extends State<ParcelDetailPage> {
             Text(p.title, style: context.text.displaySmall),
             const SizedBox(height: 10),
             StateTag(p.status.label, parcelColor(p.status)),
+            const SizedBox(height: 10),
+            Text(nextStepText(p), style: context.text.bodyLarge?.copyWith(color: quiet)),
             const SizedBox(height: 18),
             Panel(
               child: Column(children: [
@@ -236,12 +256,25 @@ class _ParcelDetailPageState extends State<ParcelDetailPage> {
             if (listing != null)
               Panel(
                 child: Row(children: [
-                  Expanded(child: Text('On sale for ${rupees(listing.newPrice)}', style: context.text.titleMedium)),
+                  Expanded(
+                    child: Text(
+                      listing.status == ItemStatus.back ? 'Back with you. Not on sale now.' : 'On sale for ${rupees(listing.newPrice)}',
+                      style: context.text.titleMedium,
+                    ),
+                  ),
                   Tag.item(listing.status),
                 ]),
               ),
             if (!admin) ..._sellerActions(p),
-            if (reviewing) Field('Note for the seller (optional)', note),
+            if (reviewing) ...[
+              Text(
+                'Approve only if the document shows the seller has the parcel, or the courier released or redirected it. '
+                'A refusal or failed delivery notice alone is not enough. A rejection needs a short reason.',
+                style: context.text.bodyMedium?.copyWith(color: quiet),
+              ),
+              const SizedBox(height: 12),
+              Field('Reason for the seller', note),
+            ],
             Text('Documents', style: context.text.headlineSmall),
             const SizedBox(height: 10),
             if (docs.isEmpty) Text('No document yet.', style: context.text.bodyMedium?.copyWith(color: quiet)),
@@ -264,7 +297,10 @@ class _ParcelDetailPageState extends State<ParcelDetailPage> {
       if (p.status == ParcelState.awaitingEvidence || p.status == ParcelState.rejected)
         Padding(
           padding: const EdgeInsets.only(bottom: 14),
-          child: FilledButton(onPressed: () => openPage(context, SendDocumentPage(s, p)), child: const Text('Send a document')),
+          child: FilledButton(
+            onPressed: () => openPage(context, SendDocumentPage(s, p)),
+            child: Text(p.status == ParcelState.rejected ? 'Send another document' : 'Send a document'),
+          ),
         ),
       if (p.status == ParcelState.authorized)
         Padding(
@@ -280,7 +316,7 @@ class _ParcelDetailPageState extends State<ParcelDetailPage> {
   }
 }
 
-/// Step 2: the seller sends a picture of a courier document, or of the parcel with its courier label.
+/// Step 2: the seller sends a courier release, or a photo of the parcel with its courier label.
 class SendDocumentPage extends StatefulWidget {
   const SendDocumentPage(this.store, this.parcel, {super.key});
   final Store store;
@@ -290,7 +326,7 @@ class SendDocumentPage extends StatefulWidget {
 }
 
 class _SendDocumentPageState extends State<SendDocumentPage> with Busy {
-  EvidenceKind kind = EvidenceKind.courierDocument;
+  EvidenceKind kind = EvidenceKind.courierRelease;
   String photo = '';
 
   Future<void> _pick() async {
@@ -324,7 +360,8 @@ class _SendDocumentPageState extends State<SendDocumentPage> with Busy {
 
   @override
   Widget build(BuildContext context) => FormPage(
-        title: 'Send a document', note: 'A courier letter, a receipt, or a clear photo of the parcel with its label. Only the admin sees it.',
+        title: widget.parcel.status == ParcelState.rejected ? 'Send another document' : 'Send a document',
+        note: 'A refusal or failed delivery notice alone is not enough. Send a courier release or redirection letter, or a clear photo of the parcel with its label. Only the admin sees it.',
         button: 'Send', onSave: busy || photo.isEmpty ? null : _save, error: error,
         children: [
           Pills('What does it show', kind.label, [for (final k in EvidenceKind.values) k.label], (v) => setState(() => kind = EvidenceKind.values.firstWhere((k) => k.label == v))),

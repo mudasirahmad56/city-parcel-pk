@@ -79,6 +79,24 @@ enum ItemStatus {
   final String label;
 }
 
+/// The kind of an admin removal. It decides where the parcel goes (same as private.removal_kind in supabase/setup.sql).
+/// custody: the parcel goes to rejected, so a new document and admin approval are needed before it can be listed again.
+/// conduct and listing: the parcel goes back to authorized, with no new document.
+enum RemovalKind {
+  custody,
+  conduct,
+  listing;
+
+  /// The kind of a report reason (the lists are in lib/config.dart). Null for any other text.
+  static RemovalKind? ofReason(String reason) => custodyReasons.contains(reason)
+      ? custody
+      : conductReasons.contains(reason)
+          ? conduct
+          : listingReasons.contains(reason)
+              ? listing
+              : null;
+}
+
 class Item {
   Item({
     required this.id, required this.sellerId, required this.cityId, required this.title, required this.category,
@@ -112,6 +130,7 @@ class Item {
   Json toRow() => {
         'id': id, 'sellerId': sellerId, 'cityId': cityId, 'title': title, 'category': category, 'condition': condition,
         'oldPrice': oldPrice, 'newPrice': newPrice, 'photo': photo, 'status': status.name, 'liveAt': liveAt, 'parcelId': parcelId ?? '',
+
       };
 }
 
@@ -145,12 +164,13 @@ enum ParcelState {
 class Parcel {
   Parcel({
     required this.id, required this.sellerId, required this.source, required this.title, required this.courier,
-    required this.trackingRef, required this.cityId, required this.status, this.at = 0,
+    required this.trackingRef, required this.cityId, required this.status, this.at = 0, this.declaredAt = 0, this.declaredTerms = '',
   });
   Parcel.fromRow(Json r)
       : this(
           id: r['id'], sellerId: r['sellerId'], source: ParcelSource.at(r['source']), title: r['title'], courier: r['courier'] ?? '',
           trackingRef: r['trackingRef'] ?? '', cityId: r['cityId'], status: ParcelState.at(r['status']), at: r['at'] ?? 0,
+          declaredAt: r['declaredAt'] ?? 0, declaredTerms: r['declaredTerms'] ?? '',
         );
 
   final String id, sellerId, cityId;
@@ -158,10 +178,12 @@ class Parcel {
   String title, courier, trackingRef; // trackingRef is private: only the seller and the admin see it
   ParcelState status;
   final int at; // when it was registered, in milliseconds
+  final int declaredAt; // when the seller confirmed own stock (ordinary stock only). 0 for a COD parcel
+  final String declaredTerms; // the Terms version that was accepted with that confirmation. Empty for a COD parcel
 
   Json toRow() => {
         'id': id, 'sellerId': sellerId, 'source': source.wire, 'title': title, 'courier': courier, 'trackingRef': trackingRef,
-        'cityId': cityId, 'status': status.wire, 'at': at,
+        'cityId': cityId, 'status': status.wire, 'at': at, 'declaredAt': declaredAt, 'declaredTerms': declaredTerms,
       };
 }
 
@@ -178,9 +200,11 @@ class ParcelEvent {
   Json toRow() => {'id': id, 'parcelId': parcelId, 'from': from, 'to': to.wire, 'note': note, 'at': at};
 }
 
+/// What a document proves. A courier refusal or failed delivery notice is not a kind: it never allows resale on its own.
+/// courierRelease: the courier released or redirected the parcel to the seller. parcelPhoto: the seller has the parcel, with its label.
 enum EvidenceKind {
-  courierDocument('courier_document', 'Courier document'),
-  parcelPhoto('parcel_photo', 'Photo of the parcel');
+  courierRelease('courier_release', 'Courier release or redirection letter'),
+  parcelPhoto('parcel_photo', 'Photo of the parcel with its label');
 
   const EvidenceKind(this.wire, this.label);
   final String wire, label;
