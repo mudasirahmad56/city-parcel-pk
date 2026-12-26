@@ -29,12 +29,17 @@ where table_schema = 'public' and table_name = 'members'
 order by column_name;
 
 -- 4. Old data that would stop update_1.sql (its pre-checks). Expect 0 for each. Nothing is changed here.
+--    On the existing Stage 1 database the parcel tables do NOT exist yet. This query then fails with
+--    "relation does not exist" (or "column does not exist" for declared_terms). That is expected. It does not
+--    mean any data failed a check. There is no parcel data to check yet.
 select
   (select count(*) from public.parcel_evidence where kind not in ('courier_release', 'parcel_photo')) as old_document_kinds,
   (select count(*) from public.parcels where source = 'inventory' and declared_at is null) as own_stock_without_declaration,
   (select count(*) from public.parcels where source = 'inventory' and declared_terms is null) as own_stock_without_terms_version;
 
 -- 5. Listings that have a parcel, and listings that do not. Old listings without a parcel are kept as they are.
+--    On the existing Stage 1 database items.parcel_id does NOT exist yet, so this query fails with
+--    "column parcel_id does not exist". That is expected. It does not mean any data failed a check.
 select count(*) filter (where parcel_id is null) as listings_without_parcel,
        count(*) filter (where parcel_id is not null) as listings_with_parcel
 from public.items;
@@ -65,12 +70,18 @@ where relnamespace = 'public'::regnamespace
 order by relname;
 
 -- 10. What the anonymous (not logged in) role can run in public. Expect only sellers() and over() (from part 3 of setup.sql).
-select routine_name
-from information_schema.routine_privileges
-where routine_schema = 'public' and grantee = 'anon'
-order by routine_name;
+--     Event trigger functions (return type event_trigger, such as rls_auto_enable) are not callable RPCs, so they are left out.
+--     This query only reads the grants. It does not change them.
+select r.routine_name
+from information_schema.routine_privileges r
+join pg_namespace n on n.nspname = r.routine_schema
+join pg_proc p on p.pronamespace = n.oid and p.proname = r.routine_name
+where r.routine_schema = 'public' and r.grantee = 'anon'
+  and p.prorettype <> 'event_trigger'::regtype
+order by r.routine_name;
 
--- 11. Storage buckets. photos: public, 400000 bytes. parcel-evidence: private, 400000 bytes.
+-- 11. Storage buckets. Before the migration: photos is public with 1048576 bytes (1 MB), and parcel-evidence does not exist.
+--     After update_1.sql: photos is public with 400000 bytes, and parcel-evidence is private with 400000 bytes.
 select id, public, file_size_limit
 from storage.buckets
 where id in ('photos', 'parcel-evidence');

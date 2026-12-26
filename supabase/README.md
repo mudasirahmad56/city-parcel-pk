@@ -93,7 +93,7 @@ To show the demo without internet, make both empty again.
 - **Photo limits (Stage 0):**
   - Parcel photos are uploaded to the Storage bucket `photos`. The bucket's file size limit must be **400,000 bytes**. `setup.sql` and `update_1.sql` set it. Storage then refuses any larger upload. `add_item` also checks that the uploaded file exists and is at most 400,000 bytes.
   - Profile pictures are base64 text in `members.avatar`. `set_my_photo` checks that the decoded picture is at most **100,000 bytes**.
-  - Check in the dashboard: **Storage**, `photos` bucket, file size limit should show 400 KB after you run the SQL.
+  - Check in the dashboard: **Storage**, `photos` bucket, file size limit should show 400 KB after you run `update_1.sql`. Before the migration it shows 1 MB (1048576 bytes), which is correct then.
   - Not checked against a real Supabase project. The size check in `add_item` reads `storage.objects.metadata ->> 'size'`. The owner should confirm this once on the real project.
   - Pictures stored before this change are not removed, even if they are above the new limit.
 
@@ -113,9 +113,10 @@ What to expect:
 - **1. Functions:** `close_report` with 2 arguments (`uuid, boolean`) on a project from the first setup. `update_1.sql` drops it. After the migration only `close_report(uuid, boolean, text)` exists.
 - **1. Functions:** `add_item` with 7 arguments on a project from the first setup. After the migration only the 8-argument version exists.
 - **4. Pre-check counts:** all three must be 0. Each one that is not 0 stops `update_1.sql`. Nothing is deleted. Fix those rows first.
+- **4 and 5 can return errors on the existing Stage 1 database.** The parcel tables, `declared_terms` and `items.parcel_id` do not exist there yet, so the query says "relation does not exist" or "column does not exist". That is expected. It does not mean data failed a check, because there is no parcel data to check yet. These are not failed validations.
 - **6 to 9:** constraints, indexes, policies, triggers and row level security. Parcel tables and `item_removals` may be missing on a project that never ran part 7. That is expected.
-- **10. Anonymous role:** only `sellers` and `over` may be run by `anon`. Anything else is a problem to report before the migration.
-- **11. Storage:** `photos` is public with 400000 bytes. `parcel-evidence` is private with 400000 bytes.
+- **10. Anonymous role:** only `sellers` and `over` may be run by `anon`. Anything else is a problem to report before the migration. Event trigger functions (such as `rls_auto_enable`) are not callable RPCs, so the query leaves them out. The query only reads the grants and changes nothing.
+- **11. Storage, before the migration:** `photos` is public with a 1 MB limit (1048576 bytes), and `parcel-evidence` does not exist yet. **After `update_1.sql`:** `photos` is public with 400000 bytes, and `parcel-evidence` is private with 400000 bytes. Pre and post are different on purpose. A result that shows 1048576 before the migration is correct.
 
 ### Migration (for the real project)
 1. **Back up first.** Use the backup of the Supabase project (Database, Backups) or export the tables.
@@ -134,7 +135,7 @@ What to expect:
    select relname, relrowsecurity from pg_class where relname = 'item_removals' and relnamespace = 'public'::regnamespace;
    -- expect one row with relrowsecurity = true
    ```
-   In **Storage**, check that `parcel-evidence` is private and `photos` has the 400,000 byte limit.
+   In **Storage** (after `update_1.sql`): `photos` is public with a 400,000 byte limit, and `parcel-evidence` is private with a 400,000 byte limit. See the Preflight section above (section 11).
 5. **Test with two phones** (see step 7 above): a refused parcel, a document, the admin approval, a listing, an order, a cancel, and an expiry after 3 days.
 
 Migration notes:
