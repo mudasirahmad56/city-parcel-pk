@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What Android shows before the app draws: the same green and logo as lib/screens/opening.dart. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/opening_green" />
+    <item android:gravity="center" android:width="84dp" android:height="84dp" android:bottom="27dp" android:drawable="@drawable/opening_logo" />
+</layer-list>

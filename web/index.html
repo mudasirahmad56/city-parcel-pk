@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <base href="$FLUTTER_BASE_HREF">
+  <meta charset="UTF-8">
+  <title>City Parcel PK</title>
+  <meta name="claude:search" content="A shopping app demo for parcels that buyers refused at the door, sold again in the same city at a lower price. Choose a city, order an item, sell as a verified shop, or manage sellers, members and cities as the admin. Clean white pages with large product photos and an emerald green accent. Also a marketplace or online store prototype.">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="manifest" href="manifest.json">
+  <style>
+    body { margin: 0; background: #05382A; }
+    #wait { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center; color: #CDE7D7; font: 600 16px/1.5 system-ui, sans-serif; padding: 24px; text-align: center; }
+    #wait svg { margin-bottom: 55px; }
+    #wait p { position: absolute; left: 24px; right: 24px; bottom: 64px; margin: 0; }
+  </style>
+</head>
+<body>
+  <div id="wait" role="status" aria-label="Opening City Parcel PK"><svg width="84" height="84" viewBox="0 0 100 100" aria-hidden="true"><path fill="#FFC53D" d="M50,9 L86,28 L50,47 L14,28 Z"/><path fill="#fff" d="M14,35 L47,52.5 L47,92 L14,74.5 Z"/><path fill="#fff" fill-rule="evenodd" d="M53.00,52.50 L86.00,35.00 L86.00,74.50 L53.00,92.00 ZM59.60,56.90 L67.52,52.70 L67.52,61.39 L59.60,65.59 ZM59.60,71.12 L67.52,66.92 L67.52,75.61 L59.60,79.81 ZM72.14,50.25 L80.06,46.05 L80.06,54.74 L72.14,58.94 ZM72.14,64.47 L80.06,60.27 L80.06,68.96 L72.14,73.16 Z"/></svg><p></p></div>
+  <script>
+    addEventListener('flutter-first-frame', () => document.getElementById('wait')?.remove());
+    const tell = (after, text) => setTimeout(() => { const p = document.querySelector('#wait p'); if (p) p.textContent = text; }, after);
+    tell(3000, 'Opening. The first time can take a few seconds.');
+    tell(45000, 'This is taking long. Check your internet, then open the page again.');
+  </script>
+  <script src="flutter_bootstrap.js" async></script>
+</body>
+</html>

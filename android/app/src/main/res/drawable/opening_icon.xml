@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- For Android 12 and newer. The phone cuts it to a circle, so the logo has space around it. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="240dp" android:height="240dp" android:viewportWidth="240" android:viewportHeight="240">
+    <group android:translateX="70" android:translateY="70">
+        <path android:fillColor="#FFC53D" android:pathData="M50,9 L86,28 L50,47 L14,28 Z" />
+        <path android:fillColor="#FFFFFF" android:pathData="M14,35 L47,52.5 L47,92 L14,74.5 Z" />
+        <path android:fillColor="#FFFFFF" android:fillType="evenOdd" android:pathData="M53.00,52.50 L86.00,35.00 L86.00,74.50 L53.00,92.00 ZM59.60,56.90 L67.52,52.70 L67.52,61.39 L59.60,65.59 ZM59.60,71.12 L67.52,66.92 L67.52,75.61 L59.60,79.81 ZM72.14,50.25 L80.06,46.05 L80.06,54.74 L72.14,58.94 ZM72.14,64.47 L80.06,60.27 L80.06,68.96 L72.14,73.16 Z" />
+    </group>
+</vector>

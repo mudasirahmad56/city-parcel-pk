@@ -1,0 +1,4 @@
+Sample product photos: Amazon Berkeley Objects (ABO) dataset, https://amazon-berkeley-objects.s3.amazonaws.com/index.html
+Credit: Amazon.com. Dataset built by Matthieu Guillaumin, Thomas Dideriksen, Kenan Deng, Himanshu Arora, Jasmine Collins and Jitendra Malik.
+License: Creative Commons Attribution 4.0, https://creativecommons.org/licenses/by/4.0/
+Changes: cropped, resized and placed on a plain white square.
